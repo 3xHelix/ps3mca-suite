@@ -41,9 +41,37 @@ It is made of three programs:
 
 ## Getting started
 
-### 1. Get it
+### Windows 11 (x64)
 
-**AppImage (easiest):** download `PS3MCA-Suite-<version>-x86_64.AppImage` from the Releases page, then:
+1. **Install.** Download `PS3MCA-Suite-<version>-setup.exe` from the
+   [Releases page](https://github.com/3xHelix/ps3mca-suite/releases) and run it. It installs for your user only, with
+   no administrator rights, into `%LOCALAPPDATA%\Programs\PS3MCA Suite`, and adds a Start menu entry and a desktop
+   shortcut.
+2. **Set up the adaptor's USB driver, once.** Windows has no driver for the PS3 Memory Card Adaptor, so it needs
+   Microsoft's WinUSB driver. [Zadig](https://zadig.akeo.ie) is included and does this:
+   1. Plug in the adaptor.
+   2. On the installer's last page, tick **Set up the adaptor's USB driver now (Zadig)** and press Finish. Later, use
+      Start menu → PS3MCA Suite → **Set up adaptor driver (Zadig)**. Windows asks for permission.
+   3. In Zadig, choose **Options → List All Devices**.
+   4. In the device list, choose the adaptor: USB ID **`054C 02EA`**. Check the USB ID; it may be listed under a
+      generic name. **Do not pick any other device**, or that device stops working with its usual driver.
+   5. To the right of the green arrow, choose **WinUSB**, then press **Install Driver** (or **Replace Driver**) and
+      wait for it to finish.
+   6. Unplug the adaptor and plug it in again.
+3. **Start PS3MCA Suite** from the Start menu or the desktop.
+
+Notes:
+- **Portable version:** `PS3MCA-Suite-<version>-windows-x64.zip` runs from any folder without installing. Run Zadig
+  yourself for the driver ([zadig.akeo.ie](https://zadig.akeo.ie)), with the same steps as above.
+- **Settings** are kept in `%APPDATA%\ps3mca-suite`, **backups** in `Documents\PS2 Backups`.
+- **Command line:** `ps3mca-cli.exe` is in the `bin` folder of the installation.
+- **Uninstall** from Windows Settings → Apps. Your settings, keys and backups are kept.
+- Mounting a card as a drive letter is not available on Windows yet.
+
+### Linux
+
+**AppImage (easiest):** download `PS3MCA-Suite-<version>-x86_64.AppImage` from the
+[Releases page](https://github.com/3xHelix/ps3mca-suite/releases), then:
 
 ```sh
 chmod +x PS3MCA-Suite-*.AppImage
@@ -51,11 +79,6 @@ chmod +x PS3MCA-Suite-*.AppImage
 ```
 
 It contains everything it needs and runs on Linux from about 2022 onward: Ubuntu 22.04+, Debian 12+, Fedora, Arch.
-
-**Windows 11 (x64):** download `PS3MCA-Suite-<version>-setup.exe` and run it. It installs for your user only (no
-administrator rights) and, on its last page, offers to set up the adaptor's USB driver with Zadig (included): choose
-the device `054C 02EA`, choose WinUSB, press Install Driver. A portable `…-windows-x64.zip` is also available.
-Mounting a card as a drive letter is not available on Windows yet.
 
 **From source:**
 
@@ -78,21 +101,31 @@ python3 -m venv ~/.venvs/ps3mca && ~/.venvs/ps3mca/bin/pip install PySide6 numpy
 
 The app needs PySide6 6.8 or newer and finds the programs built by `make` in the project folder.
 
-### 2. Allow access to the adaptor
-
-So that it works without `sudo`, install the device rule once:
+**Allow access to the adaptor, once,** so that it works without `sudo`:
 
 ```sh
 sudo make install        # programs to /usr/local/bin, plus the device rule
 ```
 
 Or install the rule alone: `sudo cp udev/99-ps3mca.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules`.
+With the AppImage (no source folder), create the rule with:
+
+```sh
+echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="02ea", MODE="0660", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-ps3mca.rules
+sudo udevadm control --reload-rules
+```
+
 Then unplug the adaptor and plug it in again.
 
-### 3. Add MagicGate keys (for official cards)
+### MagicGate keys (for official cards)
 
 Official Sony PS2 cards answer nothing until the reader logs in with MagicGate keys. **No keys are included.** Put
-yours in `~/.config/ps3mca/ps3mca.ini` (or `~/ps3mca.ini`) and keep the file private (`chmod 600`):
+yours in:
+
+- **Linux:** `~/.config/ps3mca/ps3mca.ini` (or `~/ps3mca.ini`); keep it private with `chmod 600`
+- **Windows:** `%APPDATA%\ps3mca\ps3mca.ini` (or `%USERPROFILE%\ps3mca.ini`)
+
+The file looks like this:
 
 ```ini
 [ps3mca]
@@ -112,11 +145,14 @@ MG_KC_MASTER_KEY      = <32>
 
 PS1 cards and images need no keys.
 
-### 4. Try it without a card
+### Try it without a card
 
 ```sh
-gui/ps3mca-suite --demo
+gui/ps3mca-suite --demo                 # Linux, from source
+./PS3MCA-Suite-*.AppImage --demo        # Linux, AppImage
 ```
+
+On Windows: `"%LOCALAPPDATA%\Programs\PS3MCA Suite\PS3MCA Suite.exe" --demo`.
 
 Demo mode shows made-up cards and touches no hardware and no files.
 
@@ -136,7 +172,7 @@ Plug in the adaptor, insert a card, and the app reads it. From there:
 | Change OPL, FreeMcBoot and uLaunchELF settings | **Tools → PS2 Settings…** (see [docs/PS2_SETTINGS.md](docs/PS2_SETTINGS.md)) |
 
 The app asks before anything is written, names the exact card, and for risky steps (restore, format, FreeMcBoot) makes a
-verified backup first. Backups go to `~/Documents/PS2 Backups` unless you change it in Settings.
+verified backup first. Backups go to `~/Documents/PS2 Backups` (Windows: `Documents\PS2 Backups`) unless you change it in Settings.
 
 **Faster, with less checking** (Settings → Cards):
 - *Read back everything written to a card*: on by default. Turning it off roughly halves write times, but a write the

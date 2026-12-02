@@ -3,7 +3,7 @@
 Manage PlayStation 2 and PlayStation 1 memory cards on Linux and Windows 11, through Sony's **PS3 Memory Card Adaptor**
 (the USB reader sold for the PS3, model CECHZM1).
 
-![PS3MCA Suite reading a MemCard Pro2 with FreeMcBoot](docs/img/main.png)
+![PS3MCA Suite reading a MemCard Pro2 with FreeMcBoot](docs/img/overview.png)
 
 It is made of three programs:
 

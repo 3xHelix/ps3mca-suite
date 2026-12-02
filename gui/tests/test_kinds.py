@@ -99,10 +99,37 @@ class Kinds(Case):
         for c in ("import", "format", "rm", "copy", "restore"):
             self.assertEqual(self.calls(c), [])
 
-    def test_third_party_128(self):
+    def test_third_party_128_wrong_layout(self):
         self.become(maker="third-party", readonly=True, pages_per_block=32, login="retail 1")
-        self.assertIn("32 pages", self.hw.info.why_readonly)
+        self.assertIn("different size", self.hw.info.why_readonly)
         self.blocked("Third-party card")
+
+    def test_third_party_128_is_writable(self):
+        self.become(maker="third-party", readonly=False, pages_per_block=32, login="retail 1")
+        self.select(self.hw)
+        self.assertEqual(self.hw.info.why_readonly, "")
+        for k in ("format", "import", "backup", "mount"):
+            self.assertTrue(self.win.a[k].isEnabled(), k)
+        from ps3mca.ui.speed_ui import why_no_write
+        self.assertIn("32", why_no_write(self.hw))
+
+    def test_imports_to_32_page_cards_are_fast(self):
+        from ps3mca import virtual
+        for ppb, fast in ((16, False), (32, True)):
+            p = self.dir + f"/n{ppb}.psu"
+            with open(p, "wb") as f:
+                f.write(virtual.psu_build(f"BASLUS-290{ppb}N", {"a": b"1" * 5000}))
+            self.become(maker="third-party", readonly=False, pages_per_block=ppb, login="retail 1")
+            n = len(self.calls("import"))
+            self.win.start_import(self.hw, [p])
+            if self.sheet is not None and hasattr(self.sheet, "ack"):
+                if self.sheet.ack:
+                    self.sheet.ack.setChecked(True)
+                self.sheet.b_ok.click()
+            self.finish()
+            calls = self.calls("import")
+            self.assertEqual(len(calls), n + 1)
+            self.assertEqual("--fast" in calls[-1], fast, calls[-1])
 
     def test_pro2(self):
         self.become(maker="mmce", mmce="8b2700", readonly=True, login="retail 1")

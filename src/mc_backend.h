@@ -50,6 +50,7 @@ typedef struct {
     char    login[16];       /* key set and slot that worked, or "" */
     char    mmce[7];         /* MMCE product, id and revision as hex, or "" */
     int     readonly;        /* never written by this program */
+    uint32_t erase_pages;    /* pages one erase wipes: 16 or 32; 0 for images */
     int     is_volatile;     /* the same device can present another card: its ID is not enough */
     char    card_id[17];     /* one-way hash of the MagicGate identity, or "" */
 } mc_desc_t;
@@ -69,15 +70,24 @@ struct mc_backend {
     int (*read_page)(void *ctx, uint32_t page_num, uint8_t *buf);
 
     /**
-     * write_block - Replace one whole erase block (MC_BLOCK_SIZE bytes).
+     * write_block - Replace one block of 16 pages (MC_BLOCK_SIZE bytes).
      *
      * Blocks, not pages, are the unit of writing because flash must be
      * erased a block at a time. Hardware verifies by reading back.
      * jb1/jb2 are the superblock's backup blocks used as a power-loss
-     * journal; pass 0,0 to write without journalling.
+     * journal, in the superblock's own units (pages_per_block); pass 0,0
+     * to write without journalling. On a card that erases 32 pages at a
+     * time the backend keeps the other 16 pages of the erase block as they
+     * are on the card, and journals the whole erase block.
      */
     int (*write_block)(void *ctx, uint32_t block, const uint8_t *data,
                        uint32_t jb1, uint32_t jb2);
+
+    /* Replace one whole erase block of erase_pages pages, as write_block does for 16.
+     * Used for cards that erase 32 pages at a time, so that changing both halves costs one
+     * erase and one journal entry rather than two. NULL where not needed (images). */
+    int (*write_eblock)(void *ctx, uint32_t eblock, const uint8_t *data,
+                        uint32_t jb1, uint32_t jb2);
 
     /* Finish a pending journal entry. Returns 0, or negative errno. */
     int (*recover)(void *ctx, uint32_t jb1, uint32_t jb2);
@@ -114,6 +124,10 @@ struct mc_backend {
 
     /** Opaque per-backend state (do not access directly). */
     void *ctx;
+
+    /* Pages one erase wipes on the medium: 16 or 32. 0 for images, where
+     * any layout can be written. */
+    uint32_t erase_pages;
 };
 
 /* Convenience wrappers so callers don't have to dereference twice */

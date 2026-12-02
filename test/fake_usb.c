@@ -18,7 +18,8 @@
  *   FAKE_SLOTOUT=FILE slot left behind, FAKE_PINGS=FILE pings received. FAKE_PPB=32 erase block.
  *   FAKE_STALE=N  N events from before we started; like the real endpoint, which is polled every
  *   100 ms, they only arrive if the caller waits that long.
- *   FAKE_STATS=FILE  "erases+programs reads illegal" written at exit */
+ *   FAKE_STATS=FILE  "erases+programs reads illegal" written at exit
+ *   FAKE_RLOG=FILE   every page read ("r N") and programmed ("w N"), in order */
 #include <libusb-1.0/libusb.h>
 #include <pthread.h>
 #include <signal.h>
@@ -35,7 +36,7 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned char *nand, *used, reply[1100], pagebuf[PG];
 static long pages, ops, reads, illegal; static int rlen, out, removed, off, wpage = -1, rpage, eblk = -1, dirty;
 static unsigned char ps1[131072];
-static FILE *trace; static long ev_i; static struct timespec t0;
+static FILE *trace, *rlog; static long ev_i; static struct timespec t0;
 static long num(const char *n) { const char *e = getenv(n); return e ? atol(e) : -1; }
 static int state(const char *s) { const char *e = getenv("FAKE_STATE"); return e && !strcmp(e, s); }
 static void save(void) { const char *p = getenv("FAKE_CARD"), *s = getenv("FAKE_STATS"); FILE *f;
@@ -50,6 +51,7 @@ static void load(void) { if (nand || !getenv("FAKE_CARD")) return;
     for (long p = 0; p < pages; p++) for (int i = 0; i < PG; i++) if (nand[p * PG + i] != 0xff) { used[p] = 1; break; }
     if (state("ps1")) { f = fopen(getenv("FAKE_CARD"), "rb"); if (fread(ps1, 1, sizeof ps1, f) != sizeof ps1) exit(99); fclose(f); }
     if (getenv("FAKE_TRACE")) trace = fopen(getenv("FAKE_TRACE"), "w");
+    if (getenv("FAKE_RLOG")) rlog = fopen(getenv("FAKE_RLOG"), "w");
     clock_gettime(CLOCK_MONOTONIC, &t0); atexit(save); }
 /* One flash operation; returns 1 if the card dies during it. */
 static int op(void) { ops++; dirty = 1; if (ops == num("FAKE_SIG_OP")) raise(SIGTERM);
@@ -57,6 +59,7 @@ static int op(void) { ops++; dirty = 1; if (ops == num("FAKE_SIG_OP")) raise(SIG
     return 0; }
 static void ok(int len) { memset(reply, 0, sizeof reply); reply[0] = 0x55; reply[1] = 0x5a; reply[2] = len; rlen = len + 4; reply[4 + len - 1] = 0x5a; }
 static int slot = -2, keyset, logged, pings;
+#define EB (num("FAKE_PPB") > 0 ? num("FAKE_PPB") : 16L)   /* pages per erase */
 static int kind(const char *s) { const char *e = getenv("FAKE_KIND"); return e && !strcmp(e, s); }
 static void note(const char *n, int v) { const char *p = getenv(n); FILE *f; if (p && (f = fopen(p, "w"))) { fprintf(f, "%d\n", v); fclose(f); } }
 static int login_ok(void) { if (slot == -2) slot = getenv("FAKE_SLOT") ? atoi(getenv("FAKE_SLOT")) : 0;
@@ -114,6 +117,7 @@ static void cmd(const unsigned char *p, int len) { if (state("ps1")) { cmd1(p, l
         if (++reads == num("FAKE_SIG_READ")) raise(SIGTERM);
         if (reads == num("FAKE_PULL_READ")) { removed = 1; rlen = 0; return; }
         rpage = r32(p + 2); off = 0; wpage = -1; if (rpage >= pages) illegal++, rpage = 0;
+        if (rlog) fprintf(rlog, "r %ld\n", (long)rpage);
         break;
     case 0x43: n = p[2]; if (off + n > PG) { illegal++; break; }
         memcpy(r + 4, nand + (long)rpage * PG + off, n); off += n; r[4 + n] = edc(r + 4, n); r[5 + n] = 0x5a; break;
@@ -125,15 +129,16 @@ static void cmd(const unsigned char *p, int len) { if (state("ps1")) { cmd1(p, l
             if (used[wpage]) { illegal++; fprintf(stderr, "fake: page %d programmed twice\n", wpage); }
             if (op()) { memcpy(nand + (long)wpage * PG, pagebuf, 200); used[wpage] = 1; rlen = 0; return; }   /* torn */
             if (trace) fprintf(trace, "%d\n", wpage);
+            if (rlog) fprintf(rlog, "w %ld\n", (long)wpage);
             used[wpage] = 1; memcpy(nand + (long)wpage * PG, pagebuf, PG);
             if (wpage / 16 == num("FAKE_BADBLOCK")) { nand[(long)wpage * PG] ^= 0xff; r[len - 1] = 0; }
             wpage = -1; }
         break;
-    case 0x21: eblk = r32(p + 2) / 16; if (eblk * 16 >= pages) illegal++, eblk = 0;
-        break;
+    case 0x21: eblk = r32(p + 2) / EB; if (eblk * EB >= pages) illegal++, eblk = 0;   /* like the real card: */
+        break;                                     /* any page of a block erases all of it */
     case 0x82: if (eblk < 0) { illegal++; break; }
-        if (op()) { for (i = 0; i < 8; i++) memset(nand + (eblk * 16L + i) * PG, 0x5a, PG), used[eblk * 16 + i] = 1; rlen = 0; return; }
-        memset(nand + eblk * 16L * PG, 0xff, 16 * PG); memset(used + eblk * 16, 0, 16); eblk = -1; break;
+        if (op()) { for (i = 0; i < EB / 2; i++) memset(nand + (eblk * EB + i) * PG, 0x5a, PG), used[eblk * EB + i] = 1; rlen = 0; return; }
+        memset(nand + eblk * EB * PG, 0xff, EB * PG); memset(used + eblk * EB, 0, EB); eblk = -1; break;
     default: illegal++; } }
 int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *d, unsigned char e, unsigned char *b, int n, int *got, unsigned t) { (void)d; (void)t;
     int r = 0; pthread_mutex_lock(&mu); *got = 0;

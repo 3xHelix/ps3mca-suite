@@ -11,6 +11,8 @@ NAMES = {"read_start": "Read: start", "read_data": "Read: 128 bytes", "finish": 
 def why_no_write(d):
     if d.info and d.info.why_readonly:
         return d.info.why_readonly
+    if d.info and d.info.pages_per_block == 32:
+        return "Only on cards that erase 16 pages at a time: this one erases 32."
     if d.info and d.info.volatile:
         return "Not on a memory card emulator: every write starts its cloud sync."
     if d.free_kb is not None and d.free_kb < 16:

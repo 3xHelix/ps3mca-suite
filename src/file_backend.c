@@ -218,6 +218,7 @@ mc_backend_t *file_backend_open(const char *path, int writable, int ecc)
 
     b->read_page      = file_read_page;
     b->write_block    = file_write_block;
+    b->write_eblock   = NULL;
     b->recover        = file_recover;
     b->read_raw       = file_read_raw;
     b->sync           = file_sync;
@@ -225,6 +226,7 @@ mc_backend_t *file_backend_open(const char *path, int writable, int ecc)
     b->get_page_count = file_get_page_count;
     b->close          = file_close;
     b->describe       = file_describe;
+    b->erase_pages    = 0;              /* any layout */
     b->ctx            = fc;
 
     return b;

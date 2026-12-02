@@ -72,6 +72,9 @@ void ps2fs_stamp(uint8_t ts[8], time_t when);
 /* The current time; PS3MCA_NOW (seconds since 1970) fixes it, so that tests can compare images byte for byte. */
 time_t ps2fs_now(void);
 void ps2fs_usage(uint32_t *total, uint32_t *avail);
+int  ps2fs_has_free(uint32_t clusters);
+void ps2fs_unmount_keep(void);                   /* cache kept for the next mount of this card */          /* without reading the whole table */
+int  ps2fs_mkdir_room(const char *path, uint32_t entries);  /* a folder with room for this many */
 time_t ps2fs_time(const uint8_t ts[8]);
 
 /* Build a fresh filesystem; refuses nothing, so callers must confirm. */
@@ -84,5 +87,14 @@ extern int ps2fs_direct;
 int  ps2fs_free_block(uint32_t *bl);
 
 /* A freshly formatted card of `pages` pages in memory; *out is malloc'd. */
-int  ps2fs_layout(uint32_t pages, uint8_t **out);
+int  ps2fs_layout(uint32_t pages, uint32_t ppb, uint8_t **out);
+/* Whether this program writes a filesystem with ppb pages per erase block to a medium that
+ * erases erase_pages at a time (0: an image). */
+int  ps2fs_layout_writable(uint32_t ppb, uint32_t erase_pages);
+/* Page 0 lost while its erase block was being rewritten (it shares one with the allocation
+ * table on cards with 32-page blocks): the superblock of a finished copy of block 0 in the
+ * journal, which is always the last two erase blocks. 0 if found. */
+int  ps2fs_sb_from_journal(uint32_t total, uint32_t erase_pages,
+                           int (*rd)(void *ctx, uint32_t page, uint8_t *buf), void *ctx,
+                           ps2fs_superblock_t *out);
 #endif

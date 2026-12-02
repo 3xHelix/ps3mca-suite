@@ -19,11 +19,42 @@ Evidence, not proof: a clone could hold every key set. The app says "answers lik
 - 8b 27 is not an assigned MMCE product ID (2 is the PRO2), so it is shown as "likely".
 - The slot (F7) is remembered by the card until it loses power. Login tries: configured keys with the slot as it is,
   developer in slot 0, retail in slot 1. If a slot was selected, it is set back to 0 on close.
-- Cards that are third-party, MMCE or erase 32 pages are read-only: in block_erase and page_data_write, write_block,
-  recover, the helper's arm() and open_card(), the driver's mount, and the app. A PRO2 ID may not be unique, and it can
-  switch virtual cards without a removal event; neither kind has ever been written by this program.
+- Third-party cards that log in (and so have a card ID) are written like Sony cards, also those that erase 32 pages at
+  a time (since 2026-12-02, see below). Cards that are not identified stay read-only. MMCE emulators other than the
+  PRO2 stay read-only. A PRO2 ID may not be unique, and it can switch virtual cards without a removal event.
+- A filesystem laid out in blocks of a different size than the card erases (16-page layout on a 32-page card) is
+  only read. Images can hold either layout and are written as they are.
 
-## Write tests, 2026-12-01 (scratch probes; the program itself still refuses both kinds)
+## Cards that erase 32 pages at a time (third-party 128 MB), 2026-12-02
+The superblock says pages_per_block 32 and its journal blocks (backup_block1/2) count 32-page blocks; the card's own
+layout here: ifc 8-11, alloc_offset 524, journal 8191/8190. The program still works in 16-page blocks; the adaptor
+code turns them into erase blocks:
+- an erase is addressed to the erase block (page = block x 32) and wipes exactly that;
+- changing 16 pages reads the other 16 as they are on the card, then journals and writes all 32. When both halves
+  change, they are written together (write_eblock), one erase and one journal entry;
+- the journal is the console's own format in 32-page units: copy of the whole erase block in backup_block1, target in
+  page 0 of backup_block2 and "copy complete" in its page 1.
+On this layout block 0 holds the superblock together with the allocation table's first clusters, so changing files can
+rewrite it. If power is lost while it is being rewritten, page 0 may be unreadable; the superblock is then taken from
+the journal's finished copy of block 0 (the journal is always the last two erase blocks) and the write is completed.
+A console that finds such a card may report it unformatted: do not format it, read or write it here once.
+Journal marks that cannot be read (power lost while the journal itself was erased) are discarded: the target is only
+touched once both marks are written. Damage in the journal blocks is not reported by check for the same reason.
+Measured on the card (read 6-14 ms per page): `info` 7 s (it reads the 512 KB allocation table); importing a 78 KB save
+32 s (14 journalled erase-block writes of 0.8 s); deleting it 5.5 s; a 7.7 MB save 788 s with the journal and 213 s
+with --fast (data into erase blocks nothing uses, unjournalled; the table and folders journalled), which the app uses
+for imports to these cards. Deleting the 7.7 MB save: 8 s.
+Faster since (same card, empty, old build against new): the 78 KB save 34.6 s -> 9.0 s, the 7.7 MB save with --fast
+397 s -> 194 s. An import now reads the allocation table only until it has found enough free space (not all 512 KB,
+twice), keeps what the check before writing read, does not read blocks that only new data will fill, makes the save's
+folders big enough at once, and compares the result with what was read back while writing instead of reading it all
+again (--verify-card still does). A full backup or check of this card takes about 27 minutes.
+Reading is limited by the card link, not by the number of requests: reading a page in three requests of 176 or 255
+bytes instead of five of 128 gave the same data and was only 9% faster (6.05 -> 5.51 ms, Sony 8 MB card), so it is not
+used. The adaptor answers 55 a4 to the one-request page read (AA 52) found in the PS3's library.
+The write speed test is refused on these cards (it puts its block back page by page, which needs 16-page erases).
+
+## Write tests, 2026-12-01 (scratch probes, before writing was supported)
 Third-party 128 MB, one blank unallocated area: program 6.2 ms, erase 1.9 ms, 3 cycles clean. An erase covers 32 pages. An
 erase addressed to page 16 of a block is accepted and wipes all 32: 16-page code would destroy data. All used pages compared
 equal afterwards.

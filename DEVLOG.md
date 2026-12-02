@@ -164,3 +164,38 @@ PS2MC_* -> PS3MCA_*, fsname ps2mc -> ps3mca, app folders ps2mc-studio -> ps3mca-
 keys ~/.config/ps3mca/ps3mca.ini (the old ~/.config/ps2mc-fuse and ~/ps3mca.ini are still read). Old driver and
 helper processes and old mounts are still recognised. The three hash labels inside card IDs keep "ps2mc": changing
 them would change every card's ID (the bulk rename did, and the tests caught it).
+
+## Writing to third-party cards, also those that erase 32 pages, 2026-12-02
+Third-party cards that log in are now written; read-only remains for unidentified cards and for a filesystem laid out
+in blocks of another size than the card erases (ps2fs_layout_writable). The program keeps 16-page blocks; the adaptor
+code maps them to the card's erase blocks (erase addressed by erase block, other half read and written back, journal
+in 32-page units as the console's), and write_eblock writes both halves at once. Images with 32-page layouts are
+written too; format --rebuild keeps an image's layout. The simulated adaptor now erases 32 pages with FAKE_PPB=32,
+so a write that would wipe the other half is caught ("page programmed twice").
+Found by the simulated power cuts: on this layout block 0 also holds the allocation table's first clusters, and a cut
+while it was being erased left a card without a superblock (a console would call it unformatted). The superblock is
+now taken from the journal's finished copy of block 0, and the write completed. Also, for all cards: journal marks
+that cannot be read (a cut while the journal was erased) made the card refuse every write until formatted; they are
+now discarded, as they never stand for a write in progress. Marks that read well but disagree are still refused.
+On the user's 128 MB card (backed up first): import of a 78 KB save verified and
+exported equal, neighbours unchanged, deleted again with the free space exactly as before; a 7.7 MB save 788 s
+journalled, 213 s with --fast (the app now uses --fast for imports to 32-page cards). The write speed test is refused
+on these cards. test/card_kinds_test.py: power cut at every flash operation of a delete and through an import.
+
+## Faster writes to large cards, 2026-12-02
+Measured with the simulated adaptor on a copy of the 128 MB card (FAKE_RLOG lists every page read and programmed):
+importing a 78 KB save read 4807 pages, 2032 of them two whole passes over the 512 KB allocation table (free space
+counted before writing, then again after mounting for writing). Now: free space is checked only until enough is found
+(ps2fs_has_free, also in create/grow); the read-only mount's cache is kept for the write mount when the journal was
+clean (ps2fs_unmount_keep, not for emulated cards); blocks that nothing on the card uses are not read before they are
+filled (BLANK, exempt from the "card changed" check); a cluster the card's table has as free is written in the first
+pass of a sync (due()), so a new folder is on the card before its entry and ps2fs_mkdir_room needs no sync of its own;
+folders are created big enough for the save (no growth, one sync each, per file); and on the adaptor with read-back
+on, the check after writing uses what was read back rather than reading the save twice more (--verify-card keeps the
+old way). 78 KB save: 4807 -> 1095 reads, 14 -> 10 journalled writes. On the real card: 34.6 s -> 9.0 s; 7.7 MB with
+--fast 397 s -> 194 s; exports identical, check clean afterwards.
+How the PS2 does it (ps2sdk mcman): 36 cached clusters, a flush rewrites the whole erase block (reading missing pages),
+journals only blocks with table/folder clusters, file data is rewritten in place unjournalled; free space rescanned
+from a hint each time; one page per SIO2 transaction. Nothing there to copy beyond what is above.
+Reads: Sony's PS3 library uses AA 52 (one-request page read); this adaptor answers 55 a4. Bigger 0x43 chunks work
+(176 and 255 bytes, data identical) but save only 9%: not used.

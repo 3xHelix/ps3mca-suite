@@ -44,7 +44,7 @@ All taken from a real card: a MemCard Pro2 with FreeMcBoot 1.966, in the adaptor
 | Official Sony PS2 cards (8 MB) | Everything |
 | Official Sony PS1 cards | Everything except FreeMcBoot |
 | 8BitMods MemCard PRO2 in the adaptor | Read, back up, careful writing (a full backup before each change) |
-| Third-party PS2 cards (a 128 MB one was tried) | Read only |
+| Third-party PS2 cards (a 128 MB one was tried) | Everything except FreeMcBoot. Larger cards are slower to write |
 | Card images | Everything |
 
 ## Getting started
@@ -224,7 +224,8 @@ fusermount3 -u ~/ps3mca-card                 # always unmount before unplugging
 ## Limitations
 
 - FreeMcBoot is signed for one physical card. A copy on another card will not boot. Install it on each card instead.
-- Third-party PS2 cards are read-only: they erase in larger blocks than the format expects.
+- Third-party cards larger than 8 MB erase 32 pages at a time, so writing to them is slower: on a 128 MB card a 78 KB
+  save takes about 9 seconds to copy, a 7.7 MB one about 3 minutes. FreeMcBoot is only installed on Sony cards.
 - Names on PS2 cards: at most 31 plain ASCII characters, without `?` or `*`.
 - Windows: mounting a card as a drive letter is not available yet; everything else works.
 

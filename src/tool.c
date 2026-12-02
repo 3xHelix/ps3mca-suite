@@ -350,6 +350,21 @@ static int g_write_block(void *c, uint32_t bl, const uint8_t *d, uint32_t j1, ui
     return r;
 }
 
+static int g_write_eblock(void *c, uint32_t e, const uint8_t *d, uint32_t j1, uint32_t j2)
+{
+    guard_t *g = c;
+    if (!g->armed)
+        return -EROFS;
+    int r = note(g, g->in->write_eblock(g->in->ctx, e, d, j1, j2));
+    g->writes += g->in->erase_pages / MC_PAGES_PER_BLOCK;  /* counted in blocks of 16 pages */
+    if (g->counting && !r) {
+        if (g->writes > g->expect)
+            g->expect = g->writes;
+        progress("write", g->writes, g->expect);
+    }
+    return r;
+}
+
 static int g_recover(void *c, uint32_t j1, uint32_t j2)
 {
     guard_t *g = c;
@@ -388,7 +403,8 @@ static mc_backend_t *guard(mc_backend_t *in)
     *b = (mc_backend_t){ .read_page = g_read_page, .write_block = g_write_block,
                          .recover = g_recover, .read_raw = g_read_raw, .gone = g_gone,
                          .sync = g_sync, .get_page_count = g_pages, .close = g_close,
-                         .ctx = g };
+                         .ctx = g, .erase_pages = in->erase_pages,
+                         .write_eblock = in->write_eblock ? g_write_eblock : NULL };
     return b;
 }
 
@@ -587,9 +603,9 @@ static void refuse_readonly(mc_backend_t *b)
     if (G(b)->d.readonly)
         die("readonly", "this kind of card is never written: it can only be read");
     if (b->read_page(b->ctx, 0, p) == 0 && superblock_parse(p, &s, NULL) == 0 &&
-        s.pages_per_block != MC_PAGES_PER_BLOCK && s.pages_per_block != 0 &&
-        s.pages_per_block % MC_PAGES_PER_BLOCK == 0)
-        die("readonly", "this card erases %u pages at a time; it can only be read", s.pages_per_block);
+        s.pages_per_block != 0 && !ps2fs_layout_writable(s.pages_per_block, b->erase_pages))
+        die("readonly", "its filesystem is laid out in blocks of %u pages, but the card erases %u at a "
+            "time; it can only be read", s.pages_per_block, b->erase_pages);
     G(b)->err = 0;
 }
 
@@ -815,10 +831,28 @@ static int sb_valid(const ps2fs_superblock_t *s, uint32_t pages)
            s->backup_block1 != s->backup_block2;
 }
 
+static int rd_backend(void *ctx, uint32_t p, uint8_t *buf)
+{
+    return mc_read_page(ctx, p, buf);
+}
+
+static int rd_card(void *ctx, uint32_t p, uint8_t *buf)
+{
+    const card_t *c = ctx;
+    if (p >= c->pages || c->st[p] == PG_BAD)
+        return -EBADMSG;
+    memcpy(buf, c->d + (size_t)p * MC_PAGE_SIZE, MC_PAGE_SIZE);
+    return 0;
+}
+
+/* A superblock lost in the middle of a write is taken from the journal's copy; card_replay()
+ * then puts that copy in place. */
 static void card_parse(card_t *c)
 {
     c->has_sb = c->st[0] != PG_BAD && superblock_parse(c->d, &c->sb, NULL) == 0 &&
                 sb_valid(&c->sb, c->pages);
+    if (!c->has_sb)
+        c->has_sb = ps2fs_sb_from_journal(c->pages, 0, rd_card, c, &c->sb) == 0 && sb_valid(&c->sb, c->pages);
     if (c->has_sb && c->sb.alloc_end > c->sb.clusters_per_card - c->sb.alloc_offset)
         c->sb.alloc_end = c->sb.clusters_per_card - c->sb.alloc_offset;
 }
@@ -853,7 +887,7 @@ static int blk_state(const card_t *c, uint32_t bl)
     return st;
 }
 
-/* Units of 16 pages per erase block. 2 only on cards that are never written. */
+/* Blocks of 16 pages per erase block of the superblock: 1, or 2 on larger cards. */
 static uint32_t KB(const ps2fs_superblock_t *s) { return s->pages_per_block / MC_PAGES_PER_BLOCK; }
 
 static int is_backup_block(const card_t *c, uint32_t bl)
@@ -902,9 +936,8 @@ static int card_journal(const card_t *c, uint32_t *target)
     memcpy(&v1, blk(c, b2), 4);
     memcpy(&v2, blk(c, b2) + MC_PAGE_SIZE, 4);
     int j = marks(v1, v2, &c->sb, c->blocks / k, target);
-    if (j != J_CLEAN && (c->st[b2 * MC_PAGES_PER_BLOCK] == PG_BAD ||
-                         c->st[b2 * MC_PAGES_PER_BLOCK + 1] == PG_BAD))
-        j = J_BROKEN;
+    if (c->st[b2 * MC_PAGES_PER_BLOCK] == PG_BAD || c->st[b2 * MC_PAGES_PER_BLOCK + 1] == PG_BAD)
+        j = J_PARTIAL;              /* unreadable marks never stand for a finished copy */
     for (uint32_t i = 0; j == J_READY && i < k; i++)
         if (blk_state(c, c->sb.backup_block1 * k + i) == PG_BAD)
             j = J_BROKEN;
@@ -1301,6 +1334,16 @@ static void mount_ro(mc_backend_t *b)
     G(b)->err = 0;
 }
 
+/* Before arm() and mount_rw(): what was read stays in memory, so the write mount does not
+ * read it all again. Not for emulated cards, whose contents can change in between. */
+static void unmount_keep(mc_backend_t *b)
+{
+    if (G(b)->d.is_volatile)
+        ps2fs_unmount();
+    else
+        ps2fs_unmount_keep();
+}
+
 /* Completes an interrupted write, so the card must already be armed. */
 static void mount_rw(mc_backend_t *b)
 {
@@ -1444,13 +1487,15 @@ static int put_save(const save_t *s, const char *tmp)
 {
     char path[MAX_PATH + 64];
     ps2fs_node_t n;
-    int r = ps2fs_create(tmp, 1);
+    /* Folders are made big enough for what goes in them, so that adding files does not
+     * grow them one write at a time. */
+    int r = ps2fs_mkdir_room(tmp, count_below(s, ""));
 
     for (uint32_t i = 0; i < s->n && !r; i++) {
         const item_t *it = &s->v[i];
         int dir = !!(it->de.mode & DF_DIRECTORY);
         snprintf(path, sizeof(path), "%s/%s", tmp, it->path);
-        if ((r = ps2fs_create(path, dir)) || dir)
+        if ((r = dir ? ps2fs_mkdir_room(path, count_below(s, it->path)) : ps2fs_create(path, 0)) || dir)
             continue;
         if (it->de.length) {
             if ((r = ps2fs_lookup(path, &n)))
@@ -1478,14 +1523,18 @@ static int same_meta(const ps2fs_dirent_t *a, const ps2fs_dirent_t *b)
            memcmp(a->created, b->created, 8) == 0 && memcmp(a->modified, b->modified, 8) == 0;
 }
 
-/* Compare with what is really on the card. Must not die(): the caller cleans up. */
-static int verify_save(const save_t *s, const char *tmp)
+/* Compare with what is really on the card. Must not die(): the caller cleans up. On the
+ * adaptor, with read-back on, every block written was already read back and compared, so
+ * what is in memory is what is on the card: it is compared from there, unless asked to
+ * read the card again (--verify-card). */
+static int verify_save(mc_backend_t *b, const save_t *s, const char *tmp)
 {
     char path[MAX_PATH + 64];
     ps2fs_node_t n;
     int r = 0;
 
-    ps2fs_drop_cache();
+    if (!G(b)->d.hw || opt.no_readback || opt.verify_card)
+        ps2fs_drop_cache();
     if ((r = ps2fs_lookup(tmp, &n)))
         return r;
     if (!same_meta(&n.de, &s->de))
@@ -1545,10 +1594,12 @@ static void store_save(mc_backend_t *b, save_t *s, const char *name, int overwri
     *replaced = r == 0;
     if (*replaced && (!overwrite || !n.is_dir))
         die("exists", "%s is already on the card", name);
-    ps2fs_usage(&total, &avail);
+    int room = want <= UINT32_MAX && ps2fs_has_free((uint32_t)want);
+    if (!room)
+        ps2fs_usage(&total, &avail);        /* the whole table, only to say how much is free */
     if (G(b)->err)
         die_io(b, -EIO, "reading the card");
-    if (want > avail)
+    if (!room)
         die("space", "not enough free space: %llu KB needed, %u KB free%s",
             (unsigned long long)want, avail,
             *replaced ? " (the old save is kept until the new one is complete)" : "");
@@ -1561,7 +1612,7 @@ static void store_save(mc_backend_t *b, save_t *s, const char *name, int overwri
     }
     if (i == 10)
         die("exists", "delete the old ~ps3mca-tmp folders first");
-    ps2fs_unmount();
+    unmount_keep(b);
 
     arm(b);
     mount_rw(b);
@@ -1573,7 +1624,7 @@ static void store_save(mc_backend_t *b, save_t *s, const char *name, int overwri
     G(b)->counting = 0;
     ps2fs_direct = 0;
     if (r == 0 && !opt.fast && !(opt.no_readback && G(b)->d.hw))
-        r = verify_save(s, tmp);
+        r = verify_save(b, s, tmp);
     if (r == 0 && *replaced) {
         if ((r = ps2fs_replace_dir(tmp, path)))
             die_io(b, r, "replacing the old save");
@@ -1591,7 +1642,7 @@ static void store_save(mc_backend_t *b, save_t *s, const char *name, int overwri
     /* And once more under its real name, after the swap. */
     if (opt.no_readback && G(b)->d.hw)
         return;
-    if ((r = verify_save(s, path)) == -EILSEQ)
+    if ((r = verify_save(b, s, path)) == -EILSEQ)
         die("mismatch", "the save read back differently after it was put in place");
     if (r)
         die_io(b, r, "verifying the save");
@@ -1640,14 +1691,16 @@ static int settle_journal(mc_backend_t *b, card_t *c)
 
     if (j == J_CLEAN)
         return 0;
-    if (j == J_READY && (r = b->write_block(b->ctx, t, blk(c, t), 0, 0)))
-        die_io(b, r, "completing an interrupted write");
+    uint32_t k = KB(&c->sb);
+    for (uint32_t i = 0; j == J_READY && i < k; i++)
+        if ((r = b->write_block(b->ctx, t * k + i, blk(c, t * k + i), 0, 0)))
+            die_io(b, r, "completing an interrupted write");
     sync_card(b);
     if ((r = b->recover(b->ctx, c->sb.backup_block1, c->sb.backup_block2)))
         die_io(b, r, "clearing the journal");
     if (!G(b)->d.hw) {              /* images: recover() leaves this to us */
         memset(m, c->sb.card_flags & 0x10 ? 0 : 0xff, sizeof(m));
-        if ((r = b->write_block(b->ctx, c->sb.backup_block2, m, 0, 0)))
+        if ((r = b->write_block(b->ctx, c->sb.backup_block2 * k, m, 0, 0)))   /* the marks' half */
             die_io(b, r, "clearing the journal");
     }
     sync_card(b);
@@ -1675,8 +1728,9 @@ static void load_system(mc_backend_t *b, card_t *c)
     memset(c->d, 0xff, (size_t)c->pages * MC_PAGE_SIZE);
     load_block(b, c, 0);
     card_parse(c);
-    if (!c->has_sb || KB(&c->sb) != 1)
+    if (!c->has_sb)
         return;
+    uint32_t k = KB(&c->sb);
     last = (c->sb.alloc_offset + (uint64_t)c->sb.rootdir_cluster) / CPB < c->blocks ?
            (c->sb.alloc_offset + c->sb.rootdir_cluster) / CPB : 0;
     if (last < c->sb.alloc_offset / CPB)
@@ -1686,10 +1740,13 @@ static void load_system(mc_backend_t *b, card_t *c)
             load_block(b, c, i);
         progress("read", i, last);
     }
-    load_block(b, c, c->sb.backup_block1);
-    load_block(b, c, c->sb.backup_block2);
+    for (uint32_t i = 0; i < k; i++) {
+        load_block(b, c, c->sb.backup_block1 * k + i);
+        load_block(b, c, c->sb.backup_block2 * k + i);
+    }
     if (card_journal(c, &t) == J_READY)
-        load_block(b, c, t);
+        for (uint32_t i = 0; i < k; i++)
+            load_block(b, c, t * k + i);
 }
 
 /* Read the destination, saving it to --pre-backup if given. No writes to it. */
@@ -1945,13 +2002,16 @@ static void rebuild(mc_backend_t *b)
             die("unsupported", "the filesystem is not damaged; use a normal format");
         ck_free(&k);
     }
-    if (ps2fs_layout(c.pages, &m))
+    /* The medium's erase size, or for an image the layout it had. */
+    uint32_t ppb = b->erase_pages ? b->erase_pages :
+                   c.has_sb && ps2fs_layout_writable(c.sb.pages_per_block, 0) ? c.sb.pages_per_block : MC_PAGES_PER_BLOCK;
+    if (ps2fs_layout(c.pages, ppb, &m))
         die("unsupported", "unsupported card size");
     const ps2fs_superblock_t *s = (const void *)m;
-    uint32_t last = s->alloc_offset / CPB, total = 0, done = 0;
+    uint32_t last = s->alloc_offset / CPB, total = 0, done = 0, jb = 2 * KB(s);
     uint8_t *todo = need(calloc(c.blocks, 1));
     for (uint32_t i = 0; i < c.blocks; i++)
-        if (i <= last || i + 2 >= c.blocks || blk_state(&c, i) >= PG_PLAIN)
+        if (i <= last || i + jb >= c.blocks || blk_state(&c, i) >= PG_PLAIN)
             total += todo[i] = 1;
     memset(blank, 0xff, sizeof(blank));
     c.has_sb = 0;                   /* no journal: its blocks are rewritten too */
@@ -2224,6 +2284,8 @@ static void cmd_speed(char **a)
         return;
 
     uint8_t pat[MC_BLOCK_SIZE], od[MC_BLOCK_SIZE], os[MC_PAGES_PER_BLOCK * MC_SPARE_SIZE];
+    if (b->erase_pages != MC_PAGES_PER_BLOCK)       /* it puts the block back exactly, page by page */
+        die("unsupported", "the write test needs a card that erases 16 pages at a time");
     if (ps2fs_mount(b, 0) != 0 || G(b)->err)
         die_io(b, -EIO, "reading the filesystem");
     int r = ps2fs_free_block(&bl);
@@ -2270,6 +2332,11 @@ static void cmd_info(char **a)
         die_io(b, r, "reading the superblock");
     }
     int fmt = superblock_parse(p, &s, NULL) == 0 && sb_valid(&s, pages), fs = 0, fmcb = 0;
+    if (!fmt && ps2fs_sb_from_journal(pages, b->erase_pages, rd_backend, b, &s) == 0 && sb_valid(&s, pages)) {
+        fmt = 1;                    /* the journal finishes it; see card_parse */
+        fault = "";
+    }
+    G(b)->err = 0;
     int j = J_CLEAN;
     if (fmt) {
         r = mc_read_page(b, s.backup_block2 * s.pages_per_block, m);
@@ -2279,7 +2346,7 @@ static void cmd_info(char **a)
             memcpy(&v2, m, 4);
         }
         if (r == -EBADMSG)
-            j = J_BROKEN;
+            j = J_PARTIAL;
         else if (r)
             die_io(b, r, "reading the journal");
         else
@@ -2344,7 +2411,7 @@ static void cmd_info(char **a)
     else
         fputs(",\"free_kb\":null,\"used_kb\":null,\"total_kb\":null", J);
     fprintf(J, ",\"system\":\"ps2\",\"maker\":\"%s\",\"login\":\"%s\",\"mmce\":\"%s\",\"volatile\":%s,\"readonly\":%s", d->maker,
-            d->login, d->mmce, d->is_volatile ? "true" : "false", d->readonly || (fmt && s.pages_per_block != MC_PAGES_PER_BLOCK) ? "true" : "false");
+            d->login, d->mmce, d->is_volatile ? "true" : "false", d->readonly || (fmt && !ps2fs_layout_writable(s.pages_per_block, d->erase_pages)) ? "true" : "false");
     fputs(",\"card_id\":", J);
     if (d->hw && *d->card_id)
         js(J, d->card_id);
@@ -2532,7 +2599,7 @@ static void cmd_rm(char **a)
     int r = ps2fs_lookup(path, &n);
     if (r)
         die_io(b, r, a[1]);
-    ps2fs_unmount();
+    unmount_keep(b);
     arm(b);
     mount_rw(b);
     progress("write", 0, 1);
@@ -2739,6 +2806,11 @@ static void cmd_check(char **a)
     if (j == J_BROKEN)
         ck_err(&k, "the journal is inconsistent");
     for (uint32_t p = 0; p < c.pages; p++) {
+        /* Damage in the journal blocks is what an interrupted write leaves there: nothing
+         * refers to it, and the next write erases it. A finished copy that is damaged is
+         * reported as an inconsistent journal. */
+        if (c.st[p] == PG_BAD && is_backup_block(&c, p / MC_PAGES_PER_BLOCK))
+            continue;
         if (c.st[p] == PG_BAD)
             ck_err(&k, "page %u: uncorrectable ECC error", p);
         else if (c.st[p] == PG_PLAIN && !is_backup_block(&c, p / MC_PAGES_PER_BLOCK))
@@ -2810,6 +2882,8 @@ static void cmd_sign(char **a)
     confirm(b);
     if (G(b)->d.readonly)
         refuse_readonly(b);
+    if (strcmp(G(b)->d.maker, "third-party") == 0)  /* FreeMcBoot is only installed on Sony cards */
+        die("readonly", "only a card that answers like a Sony card can sign");
     int r = ps3mca_bind(G(b)->in, f, &off, key);
     if (r == -EINVAL)
         die("unsupported", "%s is not a signed program", a[1]);

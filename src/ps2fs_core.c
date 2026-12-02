@@ -25,10 +25,15 @@ enum { CLEAN, P_DATA, P_FAT, P_DIR };
 static mc_backend_t      *B;
 static ps2fs_superblock_t sb;
 static uint32_t blocks, maxalloc;
+static uint32_t kb = 1;          /* blocks of 16 pages per erase block of the superblock: 1 or 2 */
 static uint8_t *cache, *base;    /* current contents / contents on the card */
-static uint8_t *loaded;          /* per block */
+static uint8_t *loaded;          /* per block: 0, 1 = read, BLANK = see blank() */
+#define BLANK 2
 static uint8_t *dirty;           /* per cluster: P_* */
-static int      rw, poisoned;
+static int free_on_card(uint32_t c);
+static int      rw, poisoned, clean;
+/* Kept by ps2fs_unmount_keep() for the next mount of the same card. */
+static struct { mc_backend_t *b; uint32_t blocks; uint8_t *cache, *base, *loaded; } warm;
 static atomic_int unsaved;
 
 /* ---- block cache ------------------------------------------------------ */
@@ -59,6 +64,21 @@ static uint8_t *get(uint32_t c)
     return cache + (size_t)c * CS;
 }
 
+static int unused_on_card(uint32_t bl);
+
+/* A block nothing on the card uses need not be read before it is filled: whatever is in
+ * it belongs to no one. It is taken to be blank (0xff), and stays so marked until it is
+ * written; the check that the card still holds what was read does not apply to it. */
+static int blank(uint32_t bl)
+{
+    if (loaded[bl] || !unused_on_card(bl))
+        return loaded[bl] == BLANK;
+    memset(base + (size_t)bl * MC_BLOCK_SIZE, 0xff, MC_BLOCK_SIZE);
+    memset(cache + (size_t)bl * MC_BLOCK_SIZE, 0xff, MC_BLOCK_SIZE);
+    loaded[bl] = BLANK;
+    return 1;
+}
+
 static void mark(uint32_t c, int prio)
 {
     atomic_store(&unsaved, 1);
@@ -83,22 +103,34 @@ int ps2fs_direct;
 
 /* Nothing on the card itself refers to any cluster of this block. Judged by the table as
  * it is on the card, not by what is waiting to be written. */
+static int free_on_card(uint32_t c)
+{
+    if (c < sb.alloc_offset || c - sb.alloc_offset >= sb.alloc_end)
+        return 0;
+    uint32_t n = c - sb.alloc_offset, i = n / 256, ind = i / 256 < 32 ? sb.ifc_list[i / 256] : 0, f, v;
+    if (!ind || !get(ind))          /* loads the card's copy too */
+        return 0;
+    memcpy(&f, base + (size_t)ind * CS + i % 256 * 4, 4);
+    if (!f || !get(f))
+        return 0;
+    memcpy(&v, base + (size_t)f * CS + n % 256 * 4, 4);
+    return !(v & FAT_USED);
+}
+
 static int unused_on_card(uint32_t bl)
 {
-    for (uint32_t c = bl * CPB; c < (bl + 1) * CPB; c++) {
-        if (c < sb.alloc_offset || c - sb.alloc_offset >= sb.alloc_end)
+    for (uint32_t c = bl * CPB; c < (bl + 1) * CPB; c++)
+        if (!free_on_card(c))
             return 0;
-        uint32_t n = c - sb.alloc_offset, i = n / 256, ind = i / 256 < 32 ? sb.ifc_list[i / 256] : 0, f, v;
-        if (!ind || ind / CPB >= blocks || !loaded[ind / CPB])
-            return 0;
-        memcpy(&f, base + (size_t)ind * CS + i % 256 * 4, 4);
-        if (!f || f / CPB >= blocks || !loaded[f / CPB])
-            return 0;
-        memcpy(&v, base + (size_t)f * CS + n % 256 * 4, 4);
-        if (v & FAT_USED)
-            return 0;
-    }
     return 1;
+}
+
+/* Whether cluster c is written in pass `prio`. A cluster the card's table still has as
+ * free goes in the first pass, whatever it holds: nothing on the card can lead to it yet,
+ * and this way it is there before anything does (a new folder before its entry). */
+static int due(uint32_t c, int prio)
+{
+    return dirty[c] && (dirty[c] <= prio || free_on_card(c));
 }
 
 static uint32_t count_free(void);
@@ -107,15 +139,75 @@ int ps2fs_free_block(uint32_t *out)
 {
     count_free();                   /* loads the whole table */
     for (uint32_t bl = blocks; bl-- > 1;) {
-        int bad = bl == sb.backup_block1 || bl == sb.backup_block2;
+        uint32_t e = bl / kb;
+        int bad = e == sb.backup_block1 || e == sb.backup_block2;
         for (int i = 0; !bad && i < 32; i++)
-            bad = sb.bad_block_list[i] == bl;
-        if (!bad && unused_on_card(bl)) {
+            bad = sb.bad_block_list[i] == e;
+        if (!bad && unused_on_card(bl) && (kb == 1 || unused_on_card(bl ^ 1))) {
             *out = bl;
             return 0;
         }
     }
     return -ENOSPC;
+}
+
+/* Cards that erase 32 pages at a time: both halves of an erase block in one write, with
+ * the same rules as below. */
+static int sync_pairs(int prio, int *wrote)
+{
+    static uint8_t img[2 * MC_BLOCK_SIZE], now[MC_BLOCK_SIZE];
+    int r;
+
+    for (uint32_t e = 0; e < blocks / 2; e++) {
+        int changed = 0;
+        for (uint32_t h = 0; h < 2; h++) {
+            uint32_t bl = 2 * e + h;
+            if (!loaded[bl])
+                continue;
+            uint8_t *c = cache + (size_t)bl * MC_BLOCK_SIZE, *o = base + (size_t)bl * MC_BLOCK_SIZE;
+            uint8_t *im = img + h * MC_BLOCK_SIZE;
+            memcpy(im, o, MC_BLOCK_SIZE);
+            for (uint32_t i = 0; i < CPB; i++)
+                if (due(bl * CPB + i, prio))
+                    memcpy(im + i * CS, c + i * CS, CS);
+            changed |= memcmp(im, o, MC_BLOCK_SIZE) != 0;
+        }
+        if (!changed)
+            continue;
+        for (uint32_t h = 0; h < 2; h++) {     /* the half nobody looked at yet, as it is */
+            uint32_t bl = 2 * e + h;
+            if (loaded[bl])
+                continue;
+            uint8_t *o = base + (size_t)bl * MC_BLOCK_SIZE;
+            if (!blank(bl)) {
+                if ((r = read_block(bl, o)))
+                    return r;
+                memcpy(cache + (size_t)bl * MC_BLOCK_SIZE, o, MC_BLOCK_SIZE);
+                loaded[bl] = 1;
+            }
+            memcpy(img + h * MC_BLOCK_SIZE, o, MC_BLOCK_SIZE);
+        }
+        int direct = ps2fs_direct && prio == P_DATA && unused_on_card(2 * e) && unused_on_card(2 * e + 1);
+        for (uint32_t h = 0; !direct && h < 2; h++) {
+            uint32_t bl = 2 * e + h;
+            if (loaded[bl] == BLANK && unused_on_card(bl))
+                continue;
+            if ((r = read_block(bl, now)))
+                return r;
+            if (memcmp(now, base + (size_t)bl * MC_BLOCK_SIZE, MC_BLOCK_SIZE) != 0) {
+                fprintf(stderr, "[ps2fs] card changed under us (block %u)\n", bl);
+                return -EIO;
+            }
+        }
+        r = direct ? B->write_eblock(B->ctx, e, img, 0, 0) :
+                     B->write_eblock(B->ctx, e, img, sb.backup_block1, sb.backup_block2);
+        if (r)
+            return r;
+        memcpy(base + (size_t)2 * e * MC_BLOCK_SIZE, img, sizeof(img));
+        loaded[2 * e] = loaded[2 * e + 1] = 1;
+        *wrote = 1;
+    }
+    return 0;
 }
 
 int ps2fs_sync(void)
@@ -130,7 +222,14 @@ int ps2fs_sync(void)
     if (poisoned)
         return -EIO;
     for (int prio = P_DATA; prio <= P_DIR; prio++) {
-        for (uint32_t bl = 0; bl < blocks; bl++) {
+        if (kb == 2 && B->write_eblock) {
+            if (sync_pairs(prio, &wrote)) {
+                fprintf(stderr, "[ps2fs] write error: refusing further writes\n");
+                poisoned = 1;
+                return -EIO;
+            }
+        }
+        for (uint32_t bl = 0; !(kb == 2 && B->write_eblock) && bl < blocks; bl++) {
             if (!loaded[bl])
                 continue;
             uint8_t *c = cache + (size_t)bl * MC_BLOCK_SIZE;
@@ -139,14 +238,16 @@ int ps2fs_sync(void)
              * only the clusters whose turn has come. */
             memcpy(img, o, MC_BLOCK_SIZE);
             for (uint32_t i = 0; i < CPB; i++)
-                if (dirty[bl * CPB + i] && dirty[bl * CPB + i] <= prio)
+                if (due(bl * CPB + i, prio))
                     memcpy(img + i * CS, c + i * CS, CS);
             if (memcmp(img, o, MC_BLOCK_SIZE) != 0) {
                 /* Never overwrite anything we did not expect to find there:
                  * this catches a swapped or externally modified card. */
-                int direct = ps2fs_direct && prio == P_DATA && unused_on_card(bl);
-                r = direct ? 0 : read_block(bl, now);
-                if (r == 0 && !direct && memcmp(now, o, MC_BLOCK_SIZE) != 0) {
+                int direct = ps2fs_direct && prio == P_DATA && unused_on_card(bl) &&
+                             (kb == 1 || unused_on_card(bl ^ 1));
+                int unread = loaded[bl] == BLANK && unused_on_card(bl);
+                r = direct || unread ? 0 : read_block(bl, now);
+                if (r == 0 && !direct && !unread && memcmp(now, o, MC_BLOCK_SIZE) != 0) {
                     fprintf(stderr, "[ps2fs] card changed under us (block %u)\n", bl);
                     r = -EIO;
                 }
@@ -159,6 +260,7 @@ int ps2fs_sync(void)
                     return -EIO;
                 }
                 memcpy(o, img, MC_BLOCK_SIZE);
+                loaded[bl] = 1;
                 wrote = 1;
             }
         }
@@ -248,6 +350,19 @@ static int chain_len(uint32_t c, uint32_t *n, uint32_t *last)
     return 0;
 }
 
+/* At least n clusters free. Stops as soon as it knows: on a large card the table is
+ * hundreds of KB, and reading all of it takes seconds. */
+static int enough_free(uint32_t n)
+{
+    uint32_t v;
+    for (uint32_t c = 0; n && c < maxalloc; c++)
+        if (fat_get(c, &v) == 0 && !(v & FAT_USED))
+            n--;
+    return n == 0;
+}
+
+int ps2fs_has_free(uint32_t n) { return enough_free(n); }
+
 static uint32_t count_free(void)
 {
     uint32_t n = 0, v;
@@ -265,6 +380,7 @@ static int alloc(uint32_t *out)
             return -EIO;
         if (v & FAT_USED)
             continue;
+        blank((sb.alloc_offset + c) / CPB);
         uint8_t *p = data(c);
         if (!p)
             return -EIO;
@@ -526,7 +642,7 @@ static int grow(ps2fs_node_t *n, uint32_t size)
         return 0;
     if (chain_len(n->de.cluster, &have, &last))
         return -EIO;
-    if (want > have && want - have > count_free())
+    if (want > have && !enough_free(want - have))
         return -ENOSPC;
 
     /* Clear stale bytes past the old end, including spare clusters. */
@@ -671,18 +787,20 @@ static int touch_dir(ps2fs_node_t *d)
     return put(d);
 }
 
-int ps2fs_create(const char *path, int is_dir)
+/* `room`: entries a new folder gets space for at once (besides . and ..), so that filling
+ * it needs no further growth, each of which is written to the card on its own. */
+static int create(const char *path, int is_dir, uint32_t room, int now)
 {
     ps2fs_node_t d, n;
     const char *name;
-    uint32_t i, c = NONE;
+    uint32_t i, c = NONE, more = is_dir ? (room + 1) / 2 : 0;    /* clusters past the first */
     int r = can_write();
 
     if (r || (r = parent_of(path, &d, &name)) || (r = valid_name(name)))
         return r;
     if ((r = find(&d, name, strlen(name), &n)) != -ENOENT)
         return r ? r : -EEXIST;
-    if (count_free() < (is_dir ? 2u : 1u))
+    if (!enough_free((is_dir ? 2u : 1u) + more))
         return -ENOSPC;                  /* worst case, so nothing is half done */
     if ((r = new_slot(&d, &i)))
         return r;
@@ -698,6 +816,9 @@ int ps2fs_create(const char *path, int is_dir)
         ps2fs_dirent_t dot = n.de;
         if ((r = alloc(&c)))
             return r;
+        for (uint32_t k = 0, t = c, e; k < more; k++, t = e)   /* zeroed by alloc() */
+            if ((r = alloc(&e)) || (r = fat_set(t, FAT_USED | e)))
+                return r ? r : -EIO;
         dot.cluster = d.de.cluster;
         dot.dir_entry = i;
         dot.name[0] = '.';
@@ -716,8 +837,12 @@ int ps2fs_create(const char *path, int is_dir)
     n.slot = i;
     if ((r = put(&n)) || (r = touch_dir(&d)))
         return r;
-    return is_dir ? ps2fs_sync() : 0;
+    return is_dir && now ? ps2fs_sync() : 0;
 }
+
+int ps2fs_create(const char *path, int is_dir) { return create(path, is_dir, 0, 1); }
+/* Written with the next sync, which may be much later: see due(). */
+int ps2fs_mkdir_room(const char *path, uint32_t entries) { return create(path, 1, entries, 0); }
 
 static int is_empty(const ps2fs_node_t *d)
 {
@@ -952,23 +1077,25 @@ void ps2fs_usage(uint32_t *total, uint32_t *avail)
 static int replay_journal(void)
 {
     uint32_t j1 = sb.backup_block1, j2 = sb.backup_block2, v1, v2;
-    uint32_t k = sb.pages_per_block / MC_PAGES_PER_BLOCK;      /* 2: read-only, see mount */
+    uint32_t k = kb;
     uint8_t mk[MC_BLOCK_SIZE], *copy;
 
-    if (mc_read_page(B, j2 * sb.pages_per_block, mk) ||
-        mc_read_page(B, j2 * sb.pages_per_block + 1, mk + MC_PAGE_SIZE)) {
-        fprintf(stderr, "[ps2fs] journal unreadable%s\n", rw ? "" : " (ignored, read-only)");
-        return rw ? -EIO : 0;
-    }
+    /* The target is only touched once both marks are in place, and the journal is erased
+     * only after it is finished. So marks that cannot be read (power lost while the journal
+     * was being erased or marked) never stand for a write in progress: the copy is discarded
+     * and the target is as it was, or already finished. Marks that read well but disagree
+     * are not something this program leaves behind: refused. */
+    int torn = mc_read_page(B, j2 * sb.pages_per_block, mk) ||
+               mc_read_page(B, j2 * sb.pages_per_block + 1, mk + MC_PAGE_SIZE);
     memcpy(&v1, mk, 4);
     memcpy(&v2, mk + MC_PAGE_SIZE, 4);
     if (sb.card_flags & 0x10) {                /* card erases to zeroes */
         v1 = v1 ? v1 : NONE;
         v2 = v2 ? v2 : NONE;
     }
-    if (v1 == NONE && v2 == NONE)
-        return 0;
-    if (v2 == NONE) {                          /* copy incomplete: discard it */
+    if (!torn && v1 == NONE && v2 == NONE)
+        return clean = 1, 0;
+    if (torn || v2 == NONE) {                  /* copy incomplete: discard it */
         fprintf(stderr, "[ps2fs] discarding unfinished journal entry\n");
     } else {
         if (v1 != v2 || (v1 & ~FAT_USED) >= blocks / k || (v1 & ~FAT_USED) == j1 ||
@@ -985,18 +1112,20 @@ static int replay_journal(void)
             memcpy(base + (size_t)(v1 * k + i) * MC_BLOCK_SIZE, copy + (size_t)i * MC_BLOCK_SIZE, MC_BLOCK_SIZE);
             loaded[v1 * k + i] = 1;            /* read-only mounts see it too */
         }
-        if (rw && B->write_block(B->ctx, v1, copy, 0, 0))
-            return -EIO;
+        for (uint32_t i = 0; rw && i < k; i++)
+            if (B->write_block(B->ctx, v1 * k + i, copy + (size_t)i * MC_BLOCK_SIZE, 0, 0))
+                return -EIO;
     }
     if (!rw)
         return 0;
     memset(mk, 0xff, sizeof(mk));
     int r = B->recover(B->ctx, j1, j2);
-    if (r == 0 && sb.card_flags != 0 && (mc_read_page(B, j2 * MC_PAGES_PER_BLOCK, mk) == 0)) {
+    int rd = r == 0 && sb.card_flags != 0 ? mc_read_page(B, j2 * sb.pages_per_block, mk) : 1;
+    if (rd == 0 || rd == -EBADMSG) {
         memcpy(&v1, mk, 4);
-        if (v1 != NONE && v1 != 0) {           /* image file: clear explicitly */
-            memset(mk, sb.card_flags & 0x10 ? 0 : 0xff, sizeof(mk));
-            r = B->write_block(B->ctx, j2, mk, 0, 0);
+        if (rd || (v1 != NONE && v1 != 0)) {           /* image file: clear explicitly (the marks are in */
+            memset(mk, sb.card_flags & 0x10 ? 0 : 0xff, sizeof(mk));   /* its first 16 pages) */
+            r = B->write_block(B->ctx, j2 * k, mk, 0, 0);
         }
     }
     return r;
@@ -1033,6 +1162,38 @@ static int check_tree(const ps2fs_node_t *d, uint8_t *seen, int depth)
     return 0;
 }
 
+static int rd_backend(void *ctx, uint32_t page, uint8_t *buf)
+{
+    return mc_read_page(ctx, page, buf);
+}
+
+int ps2fs_sb_from_journal(uint32_t total, uint32_t erase_pages,
+                          int (*rd)(void *ctx, uint32_t page, uint8_t *buf), void *ctx,
+                          ps2fs_superblock_t *out)
+{
+    uint8_t p[MC_PAGE_SIZE];
+
+    for (uint32_t ppb = 2 * MC_PAGES_PER_BLOCK; ppb >= MC_PAGES_PER_BLOCK; ppb /= 2) {
+        uint32_t ebl = total / ppb, j1 = ebl - 1, j2 = ebl - 2, v1, v2;
+        if ((erase_pages && ppb != erase_pages) || ebl < 8)
+            continue;
+        if (rd(ctx, j2 * ppb, p))
+            continue;
+        memcpy(&v1, p, 4);
+        if (rd(ctx, j2 * ppb + 1, p))
+            continue;
+        memcpy(&v2, p, 4);
+        if (v1 != FAT_USED || v2 != FAT_USED)  /* a finished copy of block 0 */
+            continue;
+        if (rd(ctx, j1 * ppb, p) || superblock_parse(p, out, NULL) ||
+            out->pages_per_block != ppb || out->backup_block1 != j1 || out->backup_block2 != j2)
+            continue;
+        fprintf(stderr, "[ps2fs] superblock taken from the journal: a write of block 0 was interrupted\n");
+        return 0;
+    }
+    return -1;
+}
+
 int ps2fs_mount(mc_backend_t *b, int writable)
 {
     uint8_t p[MC_PAGE_SIZE];
@@ -1043,12 +1204,14 @@ int ps2fs_mount(mc_backend_t *b, int writable)
     rw = writable;
     poisoned = 0;
     atomic_store(&unsaved, 0);
-    if (mc_read_page(b, 0, p) || superblock_parse(p, &sb, NULL)) {
+    if ((mc_read_page(b, 0, p) || superblock_parse(p, &sb, NULL)) &&
+        ps2fs_sb_from_journal(total, b->erase_pages, rd_backend, b, &sb)) {
         fprintf(stderr, "[ps2fs] no PS2 filesystem found\n");
         return -EINVAL;
     }
     if (sb.page_len != MC_PAGE_SIZE || sb.pages_per_cluster != PPC ||
-        (sb.pages_per_block != MC_PAGES_PER_BLOCK && (rw || sb.pages_per_block != 2 * MC_PAGES_PER_BLOCK)) ||
+        (sb.pages_per_block != MC_PAGES_PER_BLOCK && sb.pages_per_block != 2 * MC_PAGES_PER_BLOCK) ||
+        (rw && !ps2fs_layout_writable(sb.pages_per_block, B->erase_pages)) ||
         sb.clusters_per_card < 64 ||
         sb.clusters_per_card > total / PPC || sb.alloc_offset >= sb.clusters_per_card ||
         sb.backup_block1 >= total / sb.pages_per_block || !sb.backup_block1 ||
@@ -1064,10 +1227,20 @@ int ps2fs_mount(mc_backend_t *b, int writable)
     if (maxalloc > sb.alloc_end)
         maxalloc = sb.alloc_end;
 
+    kb     = sb.pages_per_block / MC_PAGES_PER_BLOCK;
     blocks = total / MC_PAGES_PER_BLOCK;
-    cache  = malloc((size_t)blocks * MC_BLOCK_SIZE);
-    base   = malloc((size_t)blocks * MC_BLOCK_SIZE);
-    loaded = calloc(blocks, 1);
+    clean  = 0;
+    if (warm.b == b && warm.blocks == blocks) {     /* what was read a moment ago */
+        cache = warm.cache, base = warm.base, loaded = warm.loaded;
+        warm.cache = warm.base = warm.loaded = NULL;
+    } else {
+        cache  = malloc((size_t)blocks * MC_BLOCK_SIZE);
+        base   = malloc((size_t)blocks * MC_BLOCK_SIZE);
+        loaded = calloc(blocks, 1);
+    }
+    warm.b = NULL;
+    free(warm.cache); free(warm.base); free(warm.loaded);
+    warm.cache = warm.base = warm.loaded = NULL;
     dirty  = calloc(blocks, CPB);
     if (!cache || !base || !loaded || !dirty || replay_journal() ||
         root(&r) || r.de.name[0] != '.' || !(r.de.mode & DF_DIRECTORY) ||
@@ -1093,19 +1266,46 @@ int ps2fs_mount(mc_backend_t *b, int writable)
 void ps2fs_unmount(void)
 {
     free(cache); free(base); free(loaded); free(dirty);
+    free(warm.cache); free(warm.base); free(warm.loaded);
+    memset(&warm, 0, sizeof(warm));
     cache = base = loaded = dirty = NULL;
     blocks = 0;
 }
 
+/* Like ps2fs_unmount(), but what was read is kept for the next ps2fs_mount() of the same
+ * card (ps2fs_unmount() forgets it): looking first and then writing reads it all only once.
+ * Only from a clean, unchanged mount: a journal still to be finished is read afresh. */
+void ps2fs_unmount_keep(void)
+{
+    if (!clean || atomic_load(&unsaved) || !cache) {
+        ps2fs_unmount();
+        return;
+    }
+    mc_backend_t *b = B;
+    uint32_t n = blocks;
+    uint8_t *c = cache, *o = base, *l = loaded;
+    cache = base = loaded = NULL;
+    ps2fs_unmount();
+    warm.b = b, warm.blocks = n, warm.cache = c, warm.base = o, warm.loaded = l;
+}
+
 /* ---- format ----------------------------------------------------------- */
 
-int ps2fs_layout(uint32_t pages, uint8_t **out)
+int ps2fs_layout_writable(uint32_t ppb, uint32_t erase_pages)
+{
+    return (ppb == MC_PAGES_PER_BLOCK || ppb == 2 * MC_PAGES_PER_BLOCK) &&
+           (erase_pages == 0 || erase_pages == ppb);
+}
+
+/* ppb: pages per erase block, 16 or 32. The journal blocks are the last two erase blocks. */
+int ps2fs_layout(uint32_t pages, uint32_t ppb, uint8_t **out)
 {
     uint32_t total = pages / PPC, nf = (total + 255) / 256, ni = (nf + 255) / 256;
-    uint32_t bl = total / CPB, i;
+    uint32_t bl = total / CPB, i, cpe = ppb / PPC, ebl = total / (cpe ? cpe : 1);
     ps2fs_superblock_t s = {0};
 
-    if (total < 1024 || total % CPB || ni > 32)
+    if (total < 1024 || total % CPB || ni > 32 ||
+        (ppb != MC_PAGES_PER_BLOCK && ppb != 2 * MC_PAGES_PER_BLOCK) || total % cpe)
         return -EINVAL;
     uint8_t *m = malloc((size_t)bl * MC_BLOCK_SIZE);
     if (!m)
@@ -1116,13 +1316,13 @@ int ps2fs_layout(uint32_t pages, uint8_t **out)
     memcpy(s.version, "1.2.0.0", 7);
     s.page_len = MC_PAGE_SIZE;
     s.pages_per_cluster = PPC;
-    s.pages_per_block = MC_PAGES_PER_BLOCK;
+    s.pages_per_block = (uint16_t)ppb;
     s.unused1 = 0xff00;
     s.clusters_per_card = total;
     s.alloc_offset = CPB + ni + nf;
-    s.backup_block1 = bl - 1;
-    s.backup_block2 = bl - 2;
-    s.alloc_end = (bl - 2) * CPB - s.alloc_offset;
+    s.backup_block1 = ebl - 1;
+    s.backup_block2 = ebl - 2;
+    s.alloc_end = (ebl - 2) * cpe - s.alloc_offset;
     for (i = 0; i < ni; i++)
         s.ifc_list[i] = CPB + i;
     memset(s.bad_block_list, 0xff, sizeof(s.bad_block_list));
@@ -1158,7 +1358,7 @@ int ps2fs_format(mc_backend_t *b)
 {
     uint32_t pages = mc_page_count(b), bl = pages / MC_PAGES_PER_BLOCK, i;
     uint8_t *m;
-    int r = ps2fs_layout(pages, &m);
+    int r = ps2fs_layout(pages, b->erase_pages ? b->erase_pages : MC_PAGES_PER_BLOCK, &m);
 
     if (r)
         return r;

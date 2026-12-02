@@ -31,9 +31,11 @@ def hw(*a, img=None, **f):
     img = img or IMG; st, so, pi = tmp(), tmp(), tmp(); h = sha(img)
     r = T(*a, FAKE_CARD=img, FAKE_STATS=st, FAKE_SLOTOUT=so, FAKE_PINGS=pi, **{"FAKE_" + k.upper(): v for k, v in f.items()})
     r["ops"], r["slot"], r["pings"], r["same"] = int(open(st).read().split()[0]) if os.path.exists(st) else 0, num(so), num(pi) or 0, sha(img) == h
+    r["illegal"] = int(open(st).read().split()[2]) if os.path.exists(st) else 0     # e.g. a page programmed twice without an erase
+    r["reads"] = int(open(st).read().split()[1]) if os.path.exists(st) else 0
     return r
 for kind, start, maker, login, ping, ro in (("sony", 0, "sony", "developer", 0, False), ("sony", 1, "sony", "developer 0", 0, False), ("sony", 3, "sony", "developer 0", 0, False),
-        ("third", 0, "third-party", "retail 1", 1, True), ("third", 1, "third-party", "retail 1", 1, True), ("mmce", 0, "mmce", "retail 1", 1, False)):
+        ("third", 0, "third-party", "retail 1", 1, False), ("third", 1, "third-party", "retail 1", 1, False), ("mmce", 0, "mmce", "retail 1", 1, False)):
     N = f"{kind} from slot {start}"; i = hw("info", "fakehw", kind=kind, slot=start)
     ok(N + " identified", (i.get("maker"), i.get("login"), i.get("readonly")) == (maker, login, ro), i); ok(N + " has an id", i.get("card_id")); ok(N + " pings", i["pings"] == ping, i["pings"])
     ok(N + " slot left at 0", i["slot"] in (None, 0), i["slot"]); ok(N + " mmce", i.get("mmce") == ("8b2700" if kind == "mmce" else ""))
@@ -66,21 +68,51 @@ def to528(raw_bytes):
 PAR = [bin(b).count("1") & 1 for b in range(256)]; CT = [sum((bin(b & m).count("1") & 1) << k for k, m in ((0, 0x55), (1, 0x33), (2, 0x0f), (4, 0xaa), (5, 0xcc), (6, 0xf0))) for b in range(256)]
 e32 = tmp(); open(e32, "wb").write(to528(d)); small = tmp(); open(small, "wb").write(b"")
 for name, f in (("raw", raw), ("ecc", e32)):
-    h = sha(f); i = T("info", f); ok(f"32 {name} info", i.get("readonly") is True and i.get("pages_per_block") == 32 and i.get("free_kb"), i)
+    h = sha(f); i = T("info", f); ok(f"32 {name} info", i.get("readonly") is False and i.get("pages_per_block") == 32 and i.get("free_kb"), i)
     ok(f"32 {name} ls", len(T("ls", f).get("entries", [])) == 2); c = T("check", f); ok(f"32 {name} check", c.get("error_count") == 0 and c.get("files") == 1, c); ok(f"32 {name} export", T("export", f, "SAVE", tmp())["ev"] == "result")
     ok(f"32 {name} backup", T("backup", f, tmp(), "--format", "raw")["ev"] == "result"); ok(f"32 {name} verify", T("verify", f, raw).get("equal") is True)
-    for cmd in (("import", f, P, "--as", "N"), ("rm", f, "SAVE"), ("format", f), ("format", f, "--rebuild"), ("restore", f, f + "x"), ("copy", IMG, "SAVE", f, "--as", "Z")):
-        if cmd[0] == "restore": open(f + "x", "wb").write(open(f, "rb").read()); h2 = sha(f + "x")
-        r = T(*cmd); ok(f"32 {name} {' '.join(cmd[:1])} refused", r.get("code") in ("readonly", "badfs", "unsupported") and sha(f) == h and (cmd[0] != "restore" or sha(f + "x") == h2), r)
+    for cmd in (("import", "@", P, "--as", "N"), ("rm", "@", "SAVE"), ("format", "@"), ("format", "@", "--rebuild"), ("restore", f, "@"), ("copy", IMG, "SAVE", "@", "--as", "Z")):
+        c = tmp(); open(c, "wb").write(open(f, "rb").read()); r = T(*[c if x == "@" else x for x in cmd]); i2 = T("info", c); k2 = T("check", c)
+        if "--rebuild" in cmd: ok(f"32 {name} rebuild of an undamaged image refused", r.get("code") == "unsupported" and sha(f) == h, r); continue
+        ok(f"32 {name} {cmd[0]} works", r["ev"] == "result" and i2.get("pages_per_block") == 32 and i2.get("readonly") is False and k2.get("error_count") == 0 and sha(f) == h, (r, i2, k2))
 # a finished journal copy must be seen when reading
 j = bytearray(d); t = j.index(bytes(range(250))) // 16384; assert j[t * 16384:(t + 1) * 16384] != b"\xff" * 16384
 j[(bl - 1) * 16384:bl * 16384] = j[t * 16384:(t + 1) * 16384]; m = struct.pack("<I", t | 1 << 31) + bytes(508); j[(bl - 2) * 16384:(bl - 2) * 16384 + 1024] = m + m; good = tmp(); T("export", raw, "SAVE", good); j[t * 16384:(t + 1) * 16384] = b"\x5a" * 16384
 jf = tmp(); open(jf, "wb").write(j); o = tmp(); h = sha(jf); r = T("export", jf, "SAVE", o); ok("32 journal is applied in memory", r["ev"] == "result" and sha(o) == sha(good) and sha(jf) == h, r); ok("32 journal pending", T("info", jf).get("journal") == "pending")
-i = hw("info", "fakehw", img=e32, kind="third", ppb=32); ok("32 hardware info", i.get("readonly") and i.get("maker") == "third-party" and i.get("pages_per_block") == 32, i); ok("32 hardware ls", len(hw("ls", "fakehw", img=e32, kind="third", ppb=32).get("entries", [])) == 2)
+i = hw("info", "fakehw", img=e32, kind="third", ppb=32); ok("32 hardware info", i.get("readonly") is False and i.get("maker") == "third-party" and i.get("pages_per_block") == 32, i); ok("32 hardware ls", len(hw("ls", "fakehw", img=e32, kind="third", ppb=32).get("entries", [])) == 2)
+def files(img):
+    r = T("ls", img); return None if r.get("entries") is None else frozenset(e["path"] for e in r["entries"] if not e["dir"])
+BEFORE = files(e32)
 for kind in ("third", "sony"):
-    i = hw("info", "fakehw", img=e32, kind=kind, ppb=32); ok(f"32 {kind} read-only", i.get("readonly"), i)
-    for cmd in (("rm", "fakehw", "SAVE"), ("format", "fakehw", "--rebuild", "--pre-backup", tmp()), ("import", "fakehw", P, "--as", "N")):
-        r = hw(*cmd, "--confirm-id", i["card_id"], img=e32, kind=kind, ppb=32); ok(f"32 {kind} {cmd[0]}: zero writes", r.get("code") == "readonly" and r["ops"] == 0 and r["same"], r)
+    i = hw("info", "fakehw", img=e32, kind=kind, ppb=32); ok(f"32 {kind} writable", i.get("readonly") is False, i)
+    for cmd in (("rm", "fakehw", "SAVE"), ("import", "fakehw", P, "--as", "N"), ("copy", IMG, "SAVE", "fakehw", "--as", "C"), ("format", "fakehw", "--pre-backup", tmp()), ("restore", e32, "fakehw", "--pre-backup", tmp())):
+        c = tmp(); open(c, "wb").write(open(e32, "rb").read()); r = hw(*cmd, "--confirm-id", i["card_id"], img=c, kind=kind, ppb=32); k2 = T("check", c)
+        ok(f"32 {kind} {cmd[0]}: works, no page programmed twice", r["ev"] == "result" and r["illegal"] == 0 and k2.get("error_count") == 0 and T("info", c).get("journal") == "clean", (r, k2))
+    r = hw("format", "fakehw", "--rebuild", "--pre-backup", tmp(), "--confirm-id", i["card_id"], img=e32, kind=kind, ppb=32); ok(f"32 {kind} rebuild refused, zero writes", r.get("code") == "unsupported" and r["ops"] == 0 and r["same"], r)
+    r = hw("speed", "fakehw", "--write", "--confirm-id", i["card_id"], img=e32, kind=kind, ppb=32); ok(f"32 {kind} write speed test refused, zero writes", r.get("code") == "unsupported" and r["ops"] == 0 and r["same"], r)
+# the other half of an erase block is kept: fill a card, then change a little
+full = tmp(); open(full, "wb").write(open(e32, "rb").read()); cid = hw("info", "fakehw", img=full, kind="third", ppb=32)["card_id"]
+for k in range(6): hw("import", "fakehw", P, "--as", f"F{k}", "--confirm-id", cid, img=full, kind="third", ppb=32)
+keep = {}
+for k in range(6): o = tmp(); T("export", full, f"F{k}", o); keep[k] = open(o, "rb").read()
+r = hw("rm", "fakehw", "F2", "--confirm-id", cid, img=full, kind="third", ppb=32); ok("32 rm among others", r["ev"] == "result" and r["illegal"] == 0, r)
+for k in (0, 1, 3, 4, 5):
+    o = tmp(); T("export", full, f"F{k}", o); ok(f"32 neighbour F{k} intact", os.path.exists(o) and open(o, "rb").read() == keep[k], k)
+ok("32 card checks clean", T("check", full).get("error_count") == 0)
+# power lost at every flash operation: afterwards the card is as before or as after, never in between
+for n, cmd in (("rm", ("rm", "fakehw", "SAVE")), ("import", ("import", "fakehw", P, "--as", "NEW"))):
+    c = tmp(); open(c, "wb").write(open(e32, "rb").read()); r = hw(*cmd, "--confirm-id", cid, img=c, kind="third", ppb=32); AFTER = files(c); total = r["ops"]
+    ok(f"32 {n} fixture", r["ev"] == "result" and AFTER != BEFORE, (r, AFTER))
+    for k in sorted(set(range(1, total + 1)) if n == "rm" else set(list(range(1, 40)) + list(range(40, total, 9)) + list(range(total - 40, total + 1)))):
+        c = tmp(); open(c, "wb").write(open(e32, "rb").read()); r = hw(*cmd, "--confirm-id", cid, img=c, kind="third", ppb=32, cut=k); got = files(c); k2 = T("check", c)
+        tmpdir = got is not None and {p for p in got if not p.startswith("~ps3mca-tmp")} == BEFORE    # an unfinished import's folder
+        ok(f"32 {n} cut {k}/{total}: old or new, clean", r.get("code") in ("removed", "io") and (got in (BEFORE, AFTER) or tmpdir) and k2.get("error_count") == 0, (r, got, k2))
+        x = hw("ls", "fakehw", img=c, kind="third", ppb=32); y = hw("rm", "fakehw", "SAVE", "--confirm-id", cid, img=c, kind="third", ppb=32) if "SAVE/file" in (got or ()) else {"ev": "result", "illegal": 0}
+        ok(f"32 {n} cut {k}: writable again", y["ev"] == "result" and y["illegal"] == 0 and T("check", c).get("error_count") == 0, y); os.unlink(c)
+# a 16-page layout on a card that erases 32 pages: read only
+r = hw("info", "fakehw", img=IMG, kind="third", ppb=32); ok("16 on 32: read-only", r.get("readonly") is True, r)
+for cmd in (("rm", "fakehw", "SAVE"), ("import", "fakehw", P, "--as", "N")):
+    q = tmp(); open(q, "wb").write(open(IMG, "rb").read()); x = hw(*cmd, "--confirm-id", r["card_id"], img=q, kind="third", ppb=32); ok(f"16 on 32: {cmd[0]} refused, zero writes", x.get("code") == "readonly" and x["ops"] == 0 and x["same"], x)
 for ppb in (8, 64, 1): r = hw("info", "fakehw", ppb=ppb); ok(f"{ppb} pages per block refused", r["ev"] == "error", r)
 # --- events from before ---
 for kind in ("sony", "mmce", "third"):
@@ -111,7 +143,7 @@ for n, a in ops_.items():
     pb = lambda: ("--pre-backup", tmp())
     ref("without backup", "usage", *a, "--confirm-id", ID); ref("without id", "confirm", *a, *pb()); ref("wrong id", "confirm", *a, *pb(), "--confirm-id", "0" * 16)
     ref("another virtual card", "confirm", *a, *pb(), "--confirm-id", ID, img=IMG); ref("another device", "confirm", *a, *pb(), "--confirm-id", ID, id=1); ref("the device's own id", "confirm", *a, *pb(), "--confirm-id", hw("info", "fakehw", img=IMG2)["card_id"])
-    for k in (1, 120, 5000, 20000): ref(f"pulled at read {k}", "removed", *a, *pb(), "--confirm-id", ID, pull_read=k)
+    for k in (1, 120, 5000, 16000): ref(f"pulled at read {k}", "removed", *a, *pb(), "--confirm-id", ID, pull_read=k)
     q, p = fresh(), tmp(); r = hw(*a, "--pre-backup", p, "--confirm-id", ID, img=q, kind="mmce"); files, errs = fsck(q); ok(f"mmce {n} works", r["ev"] == "result" and sha(p) == sha(IMG2) and not errs, (r, errs)); total = r["ops"]
     ok(f"mmce {n} returns the new id", r.get("card_id") == hw("info", "fakehw", img=q, kind="mmce")["card_id"] and r.get("card_id") != ID or n == "overwrite" and r.get("card_id"), r)
     for k in sorted(set([1, 2, 3, total - 1, total] + list(range(1, total, max(1, total // 14))))):
@@ -143,6 +175,14 @@ dent = lambda m, l, n: struct.pack("<HHI8sII8sI28x32s416x", m, 0, l, b"\0" * 8, 
 open(big, "wb").write(dent(0x8427, len(D_) + 2, b"BIG") + dent(0x8427, 0, b".") + dent(0x8427, 0, b"..") + b"".join(dent(0x8497, len(x), n.encode()) + x + bytes(-len(x) % 1024) for n, x in D_))
 cid = hw("info", "fakehw", img=IMG2)["card_id"]; a_, b_ = fresh(), fresh(); r1 = hw("import", "fakehw", big, "--confirm-id", cid, img=a_); r2 = hw("import", "fakehw", big, "--fast", "--confirm-id", cid, img=b_)
 ok("fast: same files as the journalled way", r1["ev"] == r2["ev"] == "result" and fsck(a_)[0] == fsck(b_)[0] and not fsck(b_)[1], (r1, r2)); ok("fast: far fewer flash operations", r2["ops"] < r1["ops"] * .62, (r1["ops"], r2["ops"])); print("  ops journalled", r1["ops"], "fast", r2["ops"])
+# --- what an import reads: the table only as far as needed, blocks to be filled not at all, the save not again ---
+qq = tmp(); open(qq, "wb").write(open(full, "rb").read()); cid2 = hw("info", "fakehw", img=qq, kind="third", ppb=32)["card_id"]
+rr1 = hw("import", "fakehw", big, "--fast", "--confirm-id", cid2, img=qq, kind="third", ppb=32); ww = sum(len(x) for _, x in D_) // 512
+ok("reads: import works", rr1["ev"] == "result" and rr1["illegal"] == 0 and T("check", qq).get("error_count") == 0, rr1)
+ok("reads: about one read per page written", rr1["reads"] < ww * 1.25 + 700, (rr1["reads"], ww)); print("  import of", ww, "pages read", rr1["reads"])
+qq = tmp(); open(qq, "wb").write(open(full, "rb").read())
+rr2 = hw("import", "fakehw", big, "--fast", "--verify-card", "--confirm-id", cid2, img=qq, kind="third", ppb=32)
+ok("reads: --verify-card reads the save again", rr2["ev"] == "result" and rr2["reads"] > rr1["reads"] + ww * .8, (rr1["reads"], rr2["reads"]))
 for x in (("rm", "fakehw", "SAVE1", "--fast"), ("format", "fakehw", "--fast"), ("copy", IMG, "SAVE", "fakehw", "--fast")): ok("fast only for import", hw(*x, "--confirm-id", cid, img=fresh()).get("code") == "usage")
 for k in sorted(set(list(range(1, 40)) + list(range(40, r2["ops"], 23)) + list(range(r2["ops"] - 30, r2["ops"] + 1)))):
     q = fresh(); r = hw("import", "fakehw", big, "--fast", "--confirm-id", cid, img=q, cut=k); f3, e3 = fsck_replayed(q)
@@ -159,6 +199,6 @@ for kind, sl in (("sony", 0), ("sony", 1), ("mmce", 0)):
     g = open(o, "rb").read() if os.path.exists(o) else b""; ok(f"sign {kind} {sl}: only 32 bytes differ", g[:40] == H[:40] and g[72:] == H[72:] and g[40:72] == want, g[40:72].hex() + " " + want.hex())
     for what, code, args, env in (("no id", "confirm", ("sign", "fakehw", kelf), {}), ("wrong id", "confirm", ("sign", "fakehw", kelf), {"cid": "0" * 16}), ("bad signature", "mismatch", ("sign", "fakehw", kelf), {"cid": cid, "badsign": 1}), ("not a program", "unsupported", ("sign", "fakehw", P), {"cid": cid}), ("missing", "notfound", ("sign", "fakehw", D + "/nope"), {"cid": cid}), ("image", "unsupported", ("sign", q, kelf), {"cid": cid})):
         o = tmp(); e = dict(env); cc = e.pop("cid", None); r = hw(*args, o, *(("--confirm-id", cc) if cc else ()), img=q, kind=kind, slot=sl, **e); ok(f"sign {kind} {what}", r.get("code") == code and not os.path.exists(o) and r["ops"] == 0 and r["slot"] in (None, 0), r)
-r = hw("sign", "fakehw", kelf, tmp(), "--confirm-id", hw("info", "fakehw", img=IMG2, kind="third")["card_id"], img=IMG2, kind="third"); ok("third-party does not sign", r.get("code") == "readonly" and r["ops"] == 0, r)
+r = hw("sign", "fakehw", kelf, tmp(), "--confirm-id", hw("info", "fakehw", img=IMG2, kind="third")["card_id"], img=IMG2, kind="third", slot=1); ok("third-party does not sign", r.get("code") == "readonly" and r["ops"] == 0, r)
 ok("two cards sign differently", (lambda a, b: a != b)(*[(lambda o: (hw("sign", "fakehw", kelf, o, "--confirm-id", hw("info", "fakehw", img=IMG2, id=x)["card_id"], img=IMG2, id=x), open(o, "rb").read())[1])(tmp()) for x in (0, 1)]) if True else 0)
 print(f"RESULT: {'FAILURES' if fails else 'all passed'} ({count} checks, {len(fails)} failed)"); subprocess.run(["rm", "-rf", D]); sys.exit(bool(fails))

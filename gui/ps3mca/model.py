@@ -70,11 +70,14 @@ class CardInfo:
     def why_readonly(self):
         if not self.readonly:
             return ""
-        if self.pages_per_block not in (0, 16):
-            return f"This card erases {self.pages_per_block} pages at a time. It can only be read."
+        if self.pages_per_block not in (0, 16, 32):
+            return f"This card's filesystem uses blocks of {self.pages_per_block} pages. It can only be read."
+        if self.maker == "third-party" and self.card_id:
+            return ("This card's filesystem is laid out in blocks of a different size than the card erases, "
+                    "so it can only be read.")
         if self.maker == "mmce":
             return "This emulator has an unusual size or no login, so it can only be read."
-        return "Cards that do not answer like a Sony card can only be read."
+        return "Cards that cannot be identified can only be read."
 
     @property
     def size_text(self):

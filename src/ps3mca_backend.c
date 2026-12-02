@@ -665,7 +665,7 @@ static int block_erase(ps3mca_ctx_t *mc, uint32_t block)
     if (still_here(mc) != 0)
         return -ENODEV;
     uint8_t cmd[9] = { 0x81, SC_ERASE_BLOCK };
-    w32(&cmd[2], block * MC_PAGES_PER_BLOCK);
+    w32(&cmd[2], block * mc->block_size);    /* an erase block of the card's own size */
     cmd[6] = calc_edc(&cmd[2], 4);
     const uint8_t confirm[4] = { 0x81, SC_ERASE_CONFIRM };
     const uint8_t wait[4]    = { 0x81, SC_ERASE_WAIT };
@@ -1049,10 +1049,10 @@ static int card_init(ps3mca_ctx_t *mc)
         return -ENODEV;
     }
 
-    /* Larger third-party cards erase 32 pages at a time. They can be read; nothing
-     * here may ever write to them, since all writing assumes 16. */
-    if (mc->block_size == 2 * MC_PAGES_PER_BLOCK)
-        mc->readonly = 1;
+    /* Third-party cards that logged in and so have an identity can be written, whether they
+     * erase 16 pages at a time or 32 (larger cards; see ps3mca_write_block). */
+    if (strcmp(mc->maker, "third-party") == 0 && mc->known)
+        mc->readonly = 0;
     if (mc->page_size != MC_PAGE_SIZE || mc->page_count == 0 ||
         (mc->block_size != MC_PAGES_PER_BLOCK && mc->block_size != 2 * MC_PAGES_PER_BLOCK)) {
         fprintf(stderr, "[ps3mca] unsupported card geometry\n");
@@ -1141,20 +1141,21 @@ static int ps3mca_read_page(void *ctx, uint32_t page, uint8_t *buf)
     return -EBADMSG;
 }
 
+/* Erase and program one erase block of the card's size (mc->block_size pages). */
 static int program_block(ps3mca_ctx_t *mc, uint32_t block, const uint8_t *data)
 {
     uint8_t spare[SPARE_SIZE], back[MC_PAGE_SIZE];
+    uint32_t n = mc->block_size;
     int r = block_erase(mc, block);
 
-    for (int i = 0; r == 0 && i < MC_PAGES_PER_BLOCK; i++) {
+    for (uint32_t i = 0; r == 0 && i < n; i++) {
         ecc_compute(data + i * MC_PAGE_SIZE, spare);
-        r = page_data_write(mc, block * MC_PAGES_PER_BLOCK + i,
-                            data + i * MC_PAGE_SIZE, spare);
+        r = page_data_write(mc, block * n + i, data + i * MC_PAGE_SIZE, spare);
     }
-    for (int i = 0; r == 0 && ps3mca_readback && i < MC_PAGES_PER_BLOCK; i++) {
-        r = ps3mca_read_page(mc, block * MC_PAGES_PER_BLOCK + i, back);
+    for (uint32_t i = 0; r == 0 && ps3mca_readback && i < n; i++) {
+        r = ps3mca_read_page(mc, block * n + i, back);
         if (r == 0 && memcmp(back, data + i * MC_PAGE_SIZE, MC_PAGE_SIZE) != 0) {
-            fprintf(stderr, "[ps3mca] verify mismatch, block %u page %d\n", block, i);
+            fprintf(stderr, "[ps3mca] verify mismatch, block %u page %u\n", block, i);
             r = -EIO;
         }
     }
@@ -1164,16 +1165,51 @@ static int program_block(ps3mca_ctx_t *mc, uint32_t block, const uint8_t *data)
 /* Journalled in the console's own format, so a PS2 can also finish a write
  * interrupted here: copy in jb1, target number in jb2 page 0, and "copy is
  * complete" in jb2 page 1. jb2 fully erased means nothing is pending. */
-static int ps3mca_write_block(void *ctx, uint32_t block, const uint8_t *data,
+static int write_whole(ps3mca_ctx_t *mc, uint32_t block, const uint8_t *data, uint32_t jb1, uint32_t jb2);
+
+/* 16 pages. On a card that erases 32, the other 16 of the erase block are kept as they
+ * are on the card: read with their ECC applied, as the caller reads, so what was last read
+ * is what is written back. */
+static int ps3mca_write_block(void *ctx, uint32_t lblock, const uint8_t *ldata,
                               uint32_t jb1, uint32_t jb2)
 {
     ps3mca_ctx_t *mc = ctx;
+    uint8_t whole[2 * MC_BLOCK_SIZE];
+
+    if (mc->block_size == MC_PAGES_PER_BLOCK)
+        return write_whole(mc, lblock, ldata, jb1, jb2);
+    if (mc->block_size != 2 * MC_PAGES_PER_BLOCK)
+        return -ENOTSUP;
+    if (!mc->writable || mc->readonly)
+        return -EROFS;
+    if (lblock >= mc->page_count / MC_PAGES_PER_BLOCK)
+        return -EINVAL;
+    uint32_t other = lblock ^ 1;
+    for (uint32_t i = 0; i < MC_PAGES_PER_BLOCK; i++) {
+        int r = ps3mca_read_page(mc, other * MC_PAGES_PER_BLOCK + i,
+                                 whole + (other & 1) * MC_BLOCK_SIZE + i * MC_PAGE_SIZE);
+        if (r != 0)
+            return r == -EBADMSG ? -EIO : r;
+    }
+    memcpy(whole + (lblock & 1) * MC_BLOCK_SIZE, ldata, MC_BLOCK_SIZE);
+    return write_whole(mc, lblock / 2, whole, jb1, jb2);
+}
+
+static int ps3mca_write_eblock(void *ctx, uint32_t block, const uint8_t *data, uint32_t jb1, uint32_t jb2)
+{
+    return write_whole(ctx, block, data, jb1, jb2);
+}
+
+/* One erase block of the card's size; block, jb1 and jb2 in erase blocks. */
+static int write_whole(ps3mca_ctx_t *mc, uint32_t block, const uint8_t *data, uint32_t jb1, uint32_t jb2)
+{
     uint8_t mark[MC_PAGE_SIZE] = {0}, spare[SPARE_SIZE];
+    uint32_t nblocks = mc->page_count / mc->block_size;
 
     if (!mc->writable || mc->readonly)
         return -EROFS;
-    if (block >= mc->page_count / MC_PAGES_PER_BLOCK || block == jb1 || block == jb2)
-        if (jb1 || jb2 || block >= mc->page_count / MC_PAGES_PER_BLOCK)
+    if (block >= nblocks || block == jb1 || block == jb2)
+        if (jb1 || jb2 || block >= nblocks)
             return -EINVAL;
     if (!jb1 && !jb2) {
         int e = -EIO;
@@ -1195,9 +1231,9 @@ static int ps3mca_write_block(void *ctx, uint32_t block, const uint8_t *data,
         if (t && session_recover(mc) != 0)
             break;
         r = block_erase(mc, jb2);
-        if (r == 0) r = page_data_write(mc, jb2 * MC_PAGES_PER_BLOCK, mark, spare);
+        if (r == 0) r = page_data_write(mc, jb2 * mc->block_size, mark, spare);
         if (r == 0) r = program_block(mc, jb1, data);
-        if (r == 0) r = page_data_write(mc, jb2 * MC_PAGES_PER_BLOCK + 1, mark, spare);
+        if (r == 0) r = page_data_write(mc, jb2 * mc->block_size + 1, mark, spare);
     }
     if (r != 0)
         return r;
@@ -1258,6 +1294,7 @@ static void ps3mca_describe(void *ctx, mc_desc_t *d)
     d->erased = (mc->card_flags & CF_ERASE_ZEROES) ? 0x00 : 0xff;
     d->card_type = mc->card_type;
     d->readonly = mc->readonly;
+    d->erase_pages = mc->block_size;
     d->is_volatile = strcmp(mc->maker, "mmce") == 0;
     memcpy(d->maker, mc->maker, sizeof(d->maker));
     memcpy(d->login, mc->login, sizeof(d->login));
@@ -1279,6 +1316,8 @@ int ps3mca_put_raw_block(mc_backend_t *b, uint32_t block, const uint8_t *data, c
 
     if (!mc->writable || mc->readonly)
         return -EROFS;
+    if (mc->block_size != MC_PAGES_PER_BLOCK)
+        return -ENOTSUP;
     if (block >= mc->page_count / MC_PAGES_PER_BLOCK)
         return -EINVAL;
     int r = block_erase(mc, block);
@@ -1439,6 +1478,7 @@ mc_backend_t *ps3mca_backend_open(int writable, const char *mg_keys_path)
 
     b->read_page      = ps3mca_read_page;
     b->write_block    = ps3mca_write_block;
+    b->write_eblock   = ps3mca_write_eblock;
     b->recover        = ps3mca_recover;
     b->read_raw       = ps3mca_read_raw;
     b->sync           = ps3mca_sync;
@@ -1447,6 +1487,7 @@ mc_backend_t *ps3mca_backend_open(int writable, const char *mg_keys_path)
     b->close          = ps3mca_close;
     b->describe       = ps3mca_describe;
     b->ctx            = mc;
+    b->erase_pages    = mc->block_size;
 
     fprintf(stderr, "[ps3mca] ready — %u pages × %u bytes (%.1f MB)\n",
             mc->page_count, mc->page_size,

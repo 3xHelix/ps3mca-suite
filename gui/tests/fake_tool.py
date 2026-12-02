@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A fake ps2mc-tool for the GUI tests: the contract, on fake cards. Never touches USB.
+"""A fake ps3mca-cli for the GUI tests: the contract, on fake cards. Never touches USB.
 
 $FAKE_TOOL_STATE holds hw.json (the inserted card; absent = no card), inject.json
 (failure injection, {command: {...}}) and calls.log (one JSON argv per line).
@@ -14,7 +14,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 sys.dont_write_bytecode = True
-from ps2mc import virtual  # noqa: E402
+from ps3mca import virtual  # noqa: E402
 
 STATE = os.environ["FAKE_TOOL_STATE"]
 stop = False

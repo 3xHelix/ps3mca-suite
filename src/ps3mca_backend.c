@@ -393,6 +393,9 @@ static int watch_prepare(ps3mca_ctx_t *mc)
 
 static int watch_start(ps3mca_ctx_t *mc)
 {
+#ifdef _WIN32
+    mc->watching = pthread_create(&mc->watcher, NULL, watch, mc) == 0;     /* no signals to keep away */
+#else
     sigset_t all, old;
 
     /* Signals must reach the FUSE thread, not this one. */
@@ -400,6 +403,7 @@ static int watch_start(ps3mca_ctx_t *mc)
     pthread_sigmask(SIG_SETMASK, &all, &old);
     mc->watching = pthread_create(&mc->watcher, NULL, watch, mc) == 0;
     pthread_sigmask(SIG_SETMASK, &old, NULL);
+#endif
     return mc->watching ? 0 : -1;
 }
 
@@ -1243,6 +1247,7 @@ static uint32_t ps3mca_get_page_count(void *ctx)
 
 static void ps3mca_describe(void *ctx, mc_desc_t *d)
 {
+    /* Part of every card ID: never change it (not even with the project's name), or all IDs change. */
     static const char label[] = "ps2mc card id 1";
     ps3mca_ctx_t *mc = ctx;
     uint8_t in[sizeof(label) + 16], h[32];

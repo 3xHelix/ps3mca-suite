@@ -8,9 +8,9 @@ from PySide6.QtWidgets import QLabel
 
 from tests import test_install as ti
 from tests.harness import Case, virtual
-from ps2mc import ops, sdcard
-from ps2mc.ui.overlay import ConfirmSheet
-from ps2mc.ui.sd_ui import SdSheet
+from ps3mca import ops, sdcard
+from ps3mca.ui.overlay import ConfirmSheet
+from ps3mca.ui.sd_ui import SdSheet
 
 setUpModule, tearDownModule = ti.setUpModule, ti.tearDownModule
 
@@ -19,7 +19,7 @@ class Sd(Case):
     card = start = False
 
     def before(self):
-        os.environ["PS2MC_TOOL"] = ti.TOOL
+        os.environ["PS3MCA_TOOL"] = ti.TOOL
         self.root = os.path.join(self.dir, "sd")
         blank = os.path.join(self.dir, "blank")
         subprocess.check_call([ti.TOOL, "create", blank, "--size", "8", "--format", "raw"], stdout=subprocess.DEVNULL)

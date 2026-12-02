@@ -129,3 +129,38 @@ as before. Old hardware tests keep --verify-card: their pull and cancel points a
 ## Copying between card files of the SD card, 2026-12-01
 SD view: several cards can be chosen and opened together; two of the same kind open side by side in the Transfer view.
 Operations now name the devices they change (Operation.written): a copy backs up only its destination, a move both.
+
+## PS2 settings editor, 2026-12-01
+ps2mc-tool put (one file, temporary name, compared, renamed over; --expect-sha), gui/ps2mc/ps2conf.py (byte-exact
+key=value model, IPCONFIG.DAT, a clone of FreeMcBoot 1.966's CNF reader), ps2schemas.py (per-file fields, OPL build
+detection), ui/ps2settings_ui.py. Research: docs/PS2_SETTINGS.md. Checked on a scratch copy of the FreeMcBoot card's
+backup: all five files round-trip exactly, OPL recognised as the bdm3 build, a real put kept the card consistent.
+Not yet used on a real card in the adaptor.
+
+## Windows 11 x64, 2026-12-02
+Helper: MinGW-w64, src/compat_win.[ch]. Found by test/win_diff.py under Wine: text mode altered CR LF in files the
+helper read and wrote (a backup's own verify caught it on the real card); open() now always adds O_BINARY; partial
+outputs are closed before deletion. App: gui/ps2mc/plat.py; cancelling writes "q" to the helper's stdin; mounting is
+off on Windows. A real card read in a Windows 11 VM (USB redirected) gave a backup identical to the Linux one;
+reading there is ~5x slower (USB redirection).
+
+## FreeMcBoot for the MemCard PRO2: prebuilt images, 2026-12-02
+Tools > FreeMcBoot > MemCard PRO2: the five images of israpps/FreeMcBoot-Installer release mcpro2-img, pinned by
+SHA-256 (the release publishes none); the 1.966 image's signed files equal those of the user's booting PRO2 card.
+Written with Restore in whole-card mode (restore --whole: the images use the console's layout, ifc 16 / alloc 49,
+while create makes ifc 8 / alloc 41), or added to a PRO2 SD card as a new card folder. Sony cards are refused as
+targets: their boot files must be signed by the card. Also: create on Windows read the new file's size by name,
+which Windows only updates on close; the size now comes from the open file.
+
+## FreeMcBoot window: three pinned downloads, 2026-12-02
+USB Installer (release latest, FMCB-1953…1966.7z), prebuilt memory card for the MemCard PRO2 (mcpro2-img) and the
+Apps package (APPS), each pinned by SHA-256 (no release publishes any); FMCB-1966.7z equals the package that installed
+the working card. Downloads unpack with 7-Zip when it is installed; Install uses the unpacked installer. The GitHub
+release listing (API) is gone.
+
+## Rename to ps3mca, 2026-12-02
+ps2mc-tool -> ps3mca-cli, ps2mc-fuse -> ps3mca-fuse, gui/ps2mc -> gui/ps3mca, desktop/ps2card -> desktop/ps3mca-card,
+PS2MC_* -> PS3MCA_*, fsname ps2mc -> ps3mca, app folders ps2mc-studio -> ps3mca-suite (copied over on first start),
+keys ~/.config/ps3mca/ps3mca.ini (the old ~/.config/ps2mc-fuse and ~/ps3mca.ini are still read). Old driver and
+helper processes and old mounts are still recognised. The three hash labels inside card IDs keep "ps2mc": changing
+them would change every card's ID (the bulk rename did, and the tests caught it).

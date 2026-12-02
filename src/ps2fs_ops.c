@@ -107,7 +107,7 @@ static void go_background(void)
 {
     int fd, keep;
 
-    openlog("ps2mc-fuse", LOG_PID, LOG_USER);
+    openlog("ps3mca-fuse", LOG_PID, LOG_USER);
     fflush(NULL);
     keep = stderr_to_syslog();      /* fd 2 is in use by it */
     fd = open("/dev/null", O_RDWR);

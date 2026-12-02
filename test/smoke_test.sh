@@ -9,13 +9,13 @@ trap 'fusermount3 -uz "$M" 2>/dev/null; rm -rf "$T"' EXIT
 ok() { if [ "$2" = "$3" ]; then echo "  PASS: $1"; else echo "  FAIL: $1 (got '$2', want '$3')"; FAIL=1; fi; }
 t()  { local n=$1; shift; "$@" >/dev/null 2>&1; ok "$n" $? 0; }
 no() { local n=$1; shift; "$@" >/dev/null 2>&1; [ $? -ne 0 ]; ok "$n" $? 0; }
-up() { ./ps2mc-fuse "$@" "$M" 2>>"$T/log" || { echo "  FAIL: mount $*"; tail -5 "$T/log"; exit 1; }; }
-dn() { fusermount3 -u "$M"; for _ in $(seq 100); do pgrep -f "ps2mc-fuse.*$M" >/dev/null || break; sleep .05; done; }
+up() { ./ps3mca-fuse "$@" "$M" 2>>"$T/log" || { echo "  FAIL: mount $*"; tail -5 "$T/log"; exit 1; }; }
+dn() { fusermount3 -u "$M"; for _ in $(seq 100); do pgrep -f "ps3mca-fuse.*$M" >/dev/null || break; sleep .05; done; }
 make >/dev/null 2>"$T/b" || { cat "$T/b"; exit 1; }
 ok "builds without warnings" "$(grep -ci warning "$T/b")" 0
 for f in "8 528" "8 512" "16 528" "32 528" "64 512" "128 512"; do set -- $f
   echo "== $1 MB, $2-byte pages"; I=$T/c$1-$2
-  truncate -s $(( $1 * 2048 * $2 )) "$I"; ./ps2mc-fuse -o format "$I" 2>>"$T/log"
+  truncate -s $(( $1 * 2048 * $2 )) "$I"; ./ps3mca-fuse -o format "$I" 2>>"$T/log"
   up "$I"; t mkdir mkdir "$M/D"; head -c 700000 /dev/urandom >"$T/r"
   t "copy" cp "$T/r" "$M/D/r"; t "read back" cmp "$T/r" "$M/D/r"
   J=(); for i in $(seq 40); do (echo "$i" >"$M/D/p$i") & J+=($!); done; wait "${J[@]}"

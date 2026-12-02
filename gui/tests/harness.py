@@ -8,9 +8,9 @@ import tempfile
 import time
 import unittest
 
-ROOT = tempfile.mkdtemp(prefix="ps2mc-studio-test-")
+ROOT = tempfile.mkdtemp(prefix="ps3mca-suite-test-")
 atexit.register(lambda: shutil.rmtree(ROOT, ignore_errors=True))
-os.environ.update(QT_QPA_PLATFORM="offscreen", PS2MC_STUDIO_TESTING="1", HOME=ROOT,
+os.environ.update(QT_QPA_PLATFORM="offscreen", PS3MCA_SUITE_TESTING="1", HOME=ROOT,
                   XDG_CONFIG_HOME=ROOT + "/config", XDG_DATA_HOME=ROOT + "/data",
                   XDG_CACHE_HOME=ROOT + "/cache", XDG_RUNTIME_DIR=ROOT)
 sys.dont_write_bytecode = True
@@ -22,12 +22,12 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
 
-from ps2mc import hw, mounts, virtual  # noqa: E402
-from ps2mc.env import RealEnv  # noqa: E402
-from ps2mc.settings import Settings  # noqa: E402
-from ps2mc.studio import Studio  # noqa: E402
-from ps2mc.ui.main import MainWindow  # noqa: E402
-from ps2mc.ui.theme import T  # noqa: E402
+from ps3mca import hw, mounts, virtual  # noqa: E402
+from ps3mca.env import RealEnv  # noqa: E402
+from ps3mca.settings import Settings  # noqa: E402
+from ps3mca.studio import Studio  # noqa: E402
+from ps3mca.ui.main import MainWindow  # noqa: E402
+from ps3mca.ui.theme import T  # noqa: E402
 
 T.reduce_motion = True
 T.apply(app)
@@ -71,9 +71,9 @@ class Case(unittest.TestCase):
         self.state = os.path.join(self.dir, "state")
         os.mkdir(self.state)
         os.environ["FAKE_TOOL_STATE"] = self.state
-        os.environ["PS2MC_TOOL"] = TOOL
-        os.environ["PS2MC_FUSE"] = os.path.join(HERE, "fake_fuse.py")
-        os.environ["PS2MC_FUSERMOUNT"] = os.path.join(HERE, "fake_fusermount.py")
+        os.environ["PS3MCA_TOOL"] = TOOL
+        os.environ["PS3MCA_FUSE"] = os.path.join(HERE, "fake_fuse.py")
+        os.environ["PS3MCA_FUSERMOUNT"] = os.path.join(HERE, "fake_fusermount.py")
         self.world = virtual.DiskWorld(self.state)
         names = [s[0] for s in virtual._SPEC]
         self.names = names

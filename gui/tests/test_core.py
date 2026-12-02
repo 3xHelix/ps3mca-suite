@@ -4,10 +4,10 @@ import tempfile
 import unittest
 
 from tests import harness
-from ps2mc import guard, ident, model, mounts, tool, util, virtual
-from ps2mc.settings import Settings
-from ps2mc.tasks import TaskError
-from ps2mc.ui import settings_ui
+from ps3mca import guard, ident, model, mounts, tool, util, virtual
+from ps3mca.settings import Settings
+from ps3mca.tasks import TaskError
+from ps3mca.ui import settings_ui
 
 
 def feed(data, code=0, crashed=False):
@@ -67,15 +67,15 @@ class Arguments(unittest.TestCase):
 
 class Hardware(unittest.TestCase):
     def test_tests_cannot_reach_hardware(self):
-        for prog in ("/usr/bin/true", os.path.join(harness.HERE, "..", "..", "ps2mc-tool"), "/tmp/fake_tool.py"):
+        for prog in ("/usr/bin/true", os.path.join(harness.HERE, "..", "..", "ps3mca-cli"), "/tmp/fake_tool.py"):
             with self.assertRaises(guard.Refused):
                 guard.check_command(prog, ["info", "hw"])
         guard.check_command(harness.TOOL, ["info", "hw"])
-        for mp in ("/home/someone/ps2card", "/mnt/x"):
+        for mp in ("/home/someone/ps3mca-card", "/mnt/x"):
             with self.assertRaises(guard.Refused):
                 guard.check_mount("/usr/bin/fusermount3", "img", mp)
         with self.assertRaises(guard.Refused):
-            guard.check_mount("/x/ps2mc-fuse", "hw", "/tmp/x")
+            guard.check_mount("/x/ps3mca-fuse", "hw", "/tmp/x")
         self.assertEqual(mounts.MountProbe().scan().mounts, [])
 
     def test_symlink_to_real_tool_is_not_fake(self):
@@ -139,8 +139,8 @@ class Names(unittest.TestCase):
 
 class Mountinfo(unittest.TestCase):
     TXT = ("36 35 98:0 / / rw - ext4 /dev/sda rw\n"
-           "40 36 0:51 / /home/u/my\\040card ro,nosuid shared:1 - fuse ps2mc ro,user_id=1000\n"
-           "41 36 0:52 / /mnt/b rw,nosuid - fuse ps2mc rw\n42 36 0:53 / /mnt/c rw - fuse other rw\nbroken\n")
+           "40 36 0:51 / /home/u/my\\040card ro,nosuid shared:1 - fuse ps3mca ro,user_id=1000\n"
+           "41 36 0:52 / /mnt/b rw,nosuid - fuse ps3mca rw\n42 36 0:53 / /mnt/c rw - fuse other rw\nbroken\n")
 
     def test_parse(self):
         m = mounts.parse_mountinfo(self.TXT)
@@ -149,10 +149,10 @@ class Mountinfo(unittest.TestCase):
 
     def test_driver_args(self):
         f = mounts.parse_driver_args
-        self.assertEqual(f(["ps2mc-fuse", "-o", "ro", "hw", "/a/b"], "/"), ("hw", "/a/b"))
-        self.assertEqual(f(["ps2mc-fuse", "-fo", "ro", "x.ps2", "m"], "/w"), ("/w/x.ps2", "/w/m"))
-        self.assertEqual(f(["ps2mc-fuse", "-d", "out", "hw"], "/"), ("hw", ""))
-        self.assertEqual(f(["ps2mc-fuse"], "/"), ("", ""))
+        self.assertEqual(f(["ps3mca-fuse", "-o", "ro", "hw", "/a/b"], "/"), ("hw", "/a/b"))
+        self.assertEqual(f(["ps3mca-fuse", "-fo", "ro", "x.ps2", "m"], "/w"), ("/w/x.ps2", "/w/m"))
+        self.assertEqual(f(["ps3mca-fuse", "-d", "out", "hw"], "/"), ("hw", ""))
+        self.assertEqual(f(["ps3mca-fuse"], "/"), ("", ""))
 
     def test_mountpoint_checks(self):
         with tempfile.TemporaryDirectory() as d:
@@ -171,9 +171,9 @@ class Mountinfo(unittest.TestCase):
 
     def test_launcher_lock_is_shared_with_the_desktop_helper(self):
         a, b = mounts.LauncherLock(), mounts.LauncherLock()
-        with open(os.path.join(harness.HERE, "../../desktop/ps2card")) as f:
-            self.assertIn("ps2card-$UID.lock", f.read())
-        self.assertTrue(a.path.endswith(f"/ps2card-{os.getuid()}.lock"))
+        with open(os.path.join(harness.HERE, "../../desktop/ps3mca-card")) as f:
+            self.assertIn("ps3mca-card-$UID.lock", f.read())
+        self.assertTrue(a.path.endswith(f"/ps3mca-card-{os.getuid()}.lock"))
         self.assertTrue(a.acquire())
         self.assertFalse(b.acquire())
         a.release()
@@ -201,25 +201,14 @@ class SettingsFile(unittest.TestCase):
 
 
 class Releases(unittest.TestCase):
-    def test_untrusted_json(self):
-        P = settings_ui.parse_releases
-        for b in (b"", b"{", b"[" * 9999, b"\xff"):
-            self.assertIsNone(P(b))
-        for b in (b"{}", b"5", b"[1,null,{}]"):
-            P(b)
-        r = P(b'[{"tag_name":"v1\\u202e","assets":[{"name":"../../x.7z","size":10,"browser_download_url":"u",'
-              b'"digest":"sha256:zz"},{"name":"big","size":9e30,"browser_download_url":"u"},'
-              b'{"name":"n","size":-1,"browser_download_url":"u"}]}]')
-        self.assertEqual(len(r[0]["assets"]), 1)
-        self.assertNotIn("/", r[0]["assets"][0]["name"])
-        self.assertIsNone(r[0]["assets"][0]["sha256"])
-
     def test_hosts(self):
-        self.assertFalse(settings_ui.url_ok(settings_ui.API))        # no network from tests
+        from ps3mca import fmcb
+        url = fmcb.INSTALLER_BASE + "FMCB-1966.7z"
+        self.assertFalse(settings_ui.url_ok(url))                    # no network from tests
         t = guard.testing
         guard.testing = lambda: False
         try:
-            self.assertTrue(settings_ui.url_ok(settings_ui.API))
+            self.assertTrue(settings_ui.url_ok(url))
             for u in ("http://api.github.com/x", "https://evil.example/x", "file:///etc/passwd",
                       "https://github.com.evil.example/", "https://api.github.com@evil.example/"):
                 self.assertFalse(settings_ui.url_ok(u), u)

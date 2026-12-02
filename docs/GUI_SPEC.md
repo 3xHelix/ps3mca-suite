@@ -1,5 +1,5 @@
 # UI spec (user's request, with adjustments)
-Desktop management app for ps2mc-fuse: physical PS2 cards via USB adaptor + .ps2/.mc2/.vmc images.
+Desktop management app for ps3mca-fuse: physical PS2 cards via USB adaptor + .ps2/.mc2/.vmc images.
 
 VISUAL: modern dark. Deep navy/near-black, cyan-blue #1ea0ff accents with subtle neon glow,
 monospace for technical values, clean sans elsewhere (Inter/Noto Sans, Hack if present, with

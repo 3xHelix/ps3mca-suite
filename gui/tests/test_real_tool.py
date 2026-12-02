@@ -1,6 +1,6 @@
-"""Integration with the real ps2mc-tool, on image files in a temporary folder only.
+"""Integration with the real ps3mca-cli, on image files in a temporary folder only.
 
-Set PS2MC_REAL_TOOL to a built ps2mc-tool, and optionally PS2MC_REAL_IMAGE to an
+Set PS3MCA_REAL_TOOL to a built ps3mca-cli, and optionally PS3MCA_REAL_IMAGE to an
 image to copy. The development guard refuses `hw` for this program.
 """
 import os
@@ -9,23 +9,23 @@ import subprocess
 import unittest
 
 from tests.harness import Case, mounts, virtual
-from ps2mc import guard, ops
-from ps2mc.ui.overlay import ConfirmSheet
-from ps2mc.ui.transfer import ConflictSheet
-from ps2mc.ui.wizards import BackupWizard, RestoreWizard
+from ps3mca import guard, ops
+from ps3mca.ui.overlay import ConfirmSheet
+from ps3mca.ui.transfer import ConflictSheet
+from ps3mca.ui.wizards import BackupWizard, RestoreWizard
 
-REAL = os.environ.get("PS2MC_REAL_TOOL", "")
-FUSE = os.environ.get("PS2MC_REAL_FUSE", "")
-IMAGE = os.environ.get("PS2MC_REAL_IMAGE", "")
+REAL = os.environ.get("PS3MCA_REAL_TOOL", "")
+FUSE = os.environ.get("PS3MCA_REAL_FUSE", "")
+IMAGE = os.environ.get("PS3MCA_REAL_IMAGE", "")
 
 
-@unittest.skipUnless(os.path.isfile(REAL), "PS2MC_REAL_TOOL is not set")
+@unittest.skipUnless(os.path.isfile(REAL), "PS3MCA_REAL_TOOL is not set")
 class Real(Case):
     card = False
     start = False
 
     def before(self):
-        os.environ["PS2MC_TOOL"] = REAL
+        os.environ["PS3MCA_TOOL"] = REAL
 
     def setUp(self):
         super().setUp()
@@ -166,7 +166,7 @@ class Real(Case):
         self.assertTrue(self.finish().ok, self.studio.history[0].outcome)
         self.assertEqual(b.saves, [])
 
-    @unittest.skipUnless(os.path.isfile(IMAGE), "PS2MC_REAL_IMAGE is not set")
+    @unittest.skipUnless(os.path.isfile(IMAGE), "PS3MCA_REAL_IMAGE is not set")
     def test_a_real_card_image(self):
         p = os.path.join(self.dir, "card.ps2")
         shutil.copyfile(IMAGE, p)
@@ -182,15 +182,15 @@ class Real(Case):
         with open(p, "rb") as x, open(out, "rb") as y:
             self.assertEqual(x.read(), y.read())
 
-    @unittest.skipUnless(os.path.isfile(FUSE) and os.path.exists("/dev/fuse"), "PS2MC_REAL_FUSE is not set")
+    @unittest.skipUnless(os.path.isfile(FUSE) and os.path.exists("/dev/fuse"), "PS3MCA_REAL_FUSE is not set")
     def test_mounted_image(self):
         """A real FUSE mount of a scratch image, below the temporary folder only."""
         a = self.new("m.ps2")
         src = self.psu("BASLUS-29001A")
         self.studio.run(ops.make_import(self.studio, a.guard(), [(src, None, False)]))
         self.assertTrue(self.finish().ok)
-        os.environ["PS2MC_FUSE"], os.environ["PS2MC_STUDIO_REAL_PROBE"] = FUSE, "tmp"
-        os.environ.pop("PS2MC_FUSERMOUNT")
+        os.environ["PS3MCA_FUSE"], os.environ["PS3MCA_SUITE_REAL_PROBE"] = FUSE, "tmp"
+        os.environ.pop("PS3MCA_FUSERMOUNT")
         self.studio.arbiter.probe = self.env.probe = mounts.MountProbe()
         mp = os.path.join(self.dir, "mp")
         try:
@@ -233,7 +233,7 @@ class Real(Case):
             self.assertEqual(self.finish().data["errors"], [])
             self.dismiss()
         finally:
-            os.environ.pop("PS2MC_STUDIO_REAL_PROBE")
+            os.environ.pop("PS3MCA_SUITE_REAL_PROBE")
             if os.path.ismount(mp):
                 subprocess.run(["fusermount3", "-u", mp], check=False)
 

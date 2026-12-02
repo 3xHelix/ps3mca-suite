@@ -1,4 +1,4 @@
-/* main.c - ps2mc-fuse command line. See usage() below. */
+/* main.c - ps3mca-fuse command line. See usage() below. */
 #define FUSE_USE_VERSION 31
 #include "mc_backend.h"
 #include "superblock.h"
@@ -30,7 +30,7 @@ static void usage(const char *p)
         "  -f              stay in the foreground\n"
         "  -o ro           read-only\n"
         "  -o ecc / noecc  force image page format (default: auto-detect)\n"
-        "  -o mgkeys=PATH  MagicGate keys (default: ~/.config/ps2mc-fuse/ps3mca.ini,\n"
+        "  -o mgkeys=PATH  MagicGate keys (default: ~/.config/ps3mca/ps3mca.ini,\n"
         "                  then ~/ps3mca.ini)\n"
         "  -o format       ERASE an image file and create an empty filesystem\n",
         p, p, p);
@@ -51,7 +51,7 @@ static void on_removed(void)
     pid_t pid;
 
     fprintf(stderr, "[ps3mca] %s\n", msg);
-    if (!getenv("PS2CARD_QUIET") &&
+    if (!getenv("PS3MCA_CARD_QUIET") &&
         posix_spawnp(&pid, "notify-send", NULL, NULL, av, environ) == 0)
         waitpid(pid, NULL, 0);
 }
@@ -78,9 +78,10 @@ static int ps1_image(const char *path, uint8_t *img)
 static char *default_keys(void)
 {
     static char path[4096];
-    const char *rel[] = { ".config/ps2mc-fuse/ps3mca.ini", "ps3mca.ini" };
+    /* As ps3mca-cli: the current place, the one before the rename, the home folder. */
+    const char *rel[] = { ".config/ps3mca/ps3mca.ini", ".config/ps2mc-fuse/ps3mca.ini", "ps3mca.ini" };
     const char *home = getenv("HOME");
-    for (int i = 0; home && i < 2; i++) {
+    for (int i = 0; home && i < 3; i++) {
         snprintf(path, sizeof(path), "%s/%s", home, rel[i]);
         if (access(path, R_OK) == 0)
             return path;
@@ -196,7 +197,7 @@ int main(int argc, char *argv[])
     if (p1) {
         static uint8_t img[PS1_SIZE];
         if (!mount || format) {
-            fprintf(stderr, "For PS1 cards, use ps2mc-tool.\n");
+            fprintf(stderr, "For PS1 cards, use ps3mca-cli.\n");
             return 1;
         }
         if (!ro) {
@@ -254,7 +255,7 @@ int main(int argc, char *argv[])
         }
     } else if (mount && !(format && ret) && ps2fs_mount(b, !ro) == 0) {
         char *fa[] = { argv[0], (char *)mnt, "-f", "-s", "-o",
-                       ro ? "ro,fsname=ps2mc" : "fsname=ps2mc" };
+                       ro ? "ro,fsname=ps3mca" : "fsname=ps3mca" };
         ret = fuse_main(6, fa, ps2fs_get_operations(), NULL);
         ps2fs_unmount();
     }

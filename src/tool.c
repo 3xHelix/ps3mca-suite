@@ -1,4 +1,4 @@
-/* tool.c - ps2mc-tool: one-shot card operations with JSON output, for the GUI.
+/* tool.c - ps3mca-cli: one-shot card operations with JSON output, for the GUI.
  * The interface is specified in docs/GUI_CONTRACT.md.
  *
  * Every backend is opened through a guard that refuses all writes until arm()
@@ -13,14 +13,18 @@
 #include "ps1fs.h"
 #include <errno.h>
 #include <fcntl.h>
+#ifndef _WIN32
 #include <poll.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifndef _WIN32
 #include <sys/file.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -37,7 +41,7 @@
 #define MAX_FILES  4096u            /* in one save */
 #define MAX_DEPTH  32
 #define MAX_PATH   1000             /* the core's limit for a parent path */
-#define TMP_NAME   "/~ps2mc-tool-tmp"
+#define TMP_NAME   "/~ps3mca-tmp"
 
 /* ---- output ----------------------------------------------------------- */
 
@@ -168,6 +172,14 @@ static void drop_output(void)
 
     if (out.fd < 0)
         return;
+#ifdef _WIN32
+    /* An open file cannot be deleted on Windows. It was created here with O_EXCL, so the name is ours. */
+    (void)a; (void)b;
+    close(out.fd);
+    out.fd = -1;
+    unlink(out.path);
+    return;
+#endif
     if (fstat(out.fd, &a) == 0 && lstat(out.path, &b) == 0 && a.st_ino == b.st_ino &&
         a.st_dev == b.st_dev)
         unlink(out.path);
@@ -175,7 +187,7 @@ static void drop_output(void)
     out.fd = -1;
 }
 
-static _Noreturn __attribute__((format(printf, 2, 3)))
+static _Noreturn __attribute__((format(gnu_printf, 2, 3)))
 void die(const char *code, const char *fmt, ...)
 {
     char msg[1024];
@@ -215,6 +227,8 @@ static struct {
     int write;                      /* speed: also time a write into free space */
     int no_readback;                /* hw writes unchecked: no read-back, no final pass */
     int verify_card;                /* backups: verify by reading the card again, not the file */
+    const char *expect;             /* put: sha256 of the file it replaces, or "none" */
+    int whole;                      /* restore: replace the whole card, also when its layout differs */
     int formatting;                 /* the command is `format` */
 } opt;
 
@@ -223,12 +237,21 @@ static int is_hw(const char *s) { return strcmp(s, HW_SRC) == 0; }
 static const char *key_file(void)
 {
     static char path[4096];
-    const char *rel[] = { ".config/ps2mc-fuse/ps3mca.ini", "ps3mca.ini" };
-    const char *home = getenv("HOME");
+    /* The current place first, then the one used before the rename to ps3mca (ps2mc-fuse), then the home folder. */
+#ifdef _WIN32
+    const char *rel[] = { "ps3mca\\ps3mca.ini", "ps2mc-fuse\\ps3mca.ini", "ps3mca.ini" };
+    const char *roots[] = { getenv("APPDATA"), getenv("APPDATA"), getenv("USERPROFILE") };
+#else
+    const char *rel[] = { ".config/ps3mca/ps3mca.ini", ".config/ps2mc-fuse/ps3mca.ini", "ps3mca.ini" };
+    const char *roots[] = { getenv("HOME"), getenv("HOME"), getenv("HOME") };
+#endif
+    const char *home = roots[0];
 
     if (opt.keys)
         return opt.keys;
-    for (int i = 0; home && i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
+        if (!(home = roots[i]))
+            continue;
         snprintf(path, sizeof(path), "%s/%s", home, rel[i]);
         if (access(path, R_OK) == 0)
             return path;
@@ -406,6 +429,15 @@ static mc_backend_t *open_card(const char *path, int writable)
                 strerror(errno));
         if (!S_ISREG(st.st_mode))       /* opening a FIFO would hang */
             die("unsupported", "%s is not a regular file", path);
+        /* The size as the open file sees it: on Windows the name's entry is only brought up to date when a file
+         * is closed, so a file just made by create (still open) would look empty. */
+        int sfd = open(path, O_RDONLY | O_CLOEXEC);
+        if (sfd >= 0) {
+            struct stat fs;
+            if (fstat(sfd, &fs) == 0)
+                st.st_size = fs.st_size;
+            close(sfd);
+        }
         if (st.st_size > MAX_IMAGE)
             die("unsupported", "%s is too large for a card image", path);
         if (!st.st_size || (st.st_size % (MC_RAW_PAGE_SIZE * MC_PAGES_PER_BLOCK) &&
@@ -474,6 +506,7 @@ static _Noreturn void die_io(mc_backend_t *b, int r, const char *what)
  * its superblock, allocation table and root directory, read from it every time. */
 static void volatile_id(mc_backend_t *b)
 {
+    /* Part of every emulator card ID: never change it, or all IDs change. */
     static const char label[] = "ps2mc emulated card 1";
     mc_desc_t *d = &G(b)->d;
     mc_desc_t base;
@@ -644,6 +677,16 @@ static void out_commit(void)
     }
 }
 
+#ifdef _WIN32
+static void out_check_chunk(const uint8_t *d, size_t n, void *arg)
+{
+    struct { sha256_t *h; off_t *at, size; const char *phase; } *c = arg;
+    sha256_update(c->h, d, n);
+    *c->at += (off_t)n;
+    progress(c->phase, (uint64_t)*c->at, (uint64_t)c->size);
+}
+#endif
+
 /* The file as it is on the disk (not in memory) has the hash of what was read from the card. */
 static void out_check(const uint8_t want[32], const char *phase)
 {
@@ -655,6 +698,17 @@ static void out_check(const uint8_t want[32], const char *phase)
     out_flush();
     posix_fadvise(out.fd, 0, 0, POSIX_FADV_DONTNEED);
     sha256_init(&h);
+#ifdef _WIN32
+    struct { sha256_t *h; off_t *at, size; const char *phase; } ctx = { &h, &at, size, phase };
+    if (compat_unbuffered_reread(out.fd, out_check_chunk, &ctx) == 0) {
+        sha256_final(&h, got);
+        if (at != size || memcmp(got, want, 32))
+            die("mismatch", "%s does not hold what was read from the card", out.path);
+        return;
+    }
+    sha256_init(&h);                /* past the cache was not possible: read it as POSIX does */
+    at = 0;
+#endif
     while ((n = pread(out.fd, buf, sizeof(buf), at)) > 0) {
         sha256_update(&h, buf, (size_t)n);
         at += n;
@@ -885,7 +939,7 @@ typedef struct {
 
 #define MAX_ERRORS 200u
 
-static __attribute__((format(printf, 2, 3)))
+static __attribute__((format(gnu_printf, 2, 3)))
 void ck_err(check_t *k, const char *fmt, ...)
 {
     va_list ap;
@@ -1506,7 +1560,7 @@ static void store_save(mc_backend_t *b, save_t *s, const char *name, int overwri
             die_io(b, r, "reading the card");
     }
     if (i == 10)
-        die("exists", "delete the old ~ps2mc-tool-tmp folders first");
+        die("exists", "delete the old ~ps3mca-tmp folders first");
     ps2fs_unmount();
 
     arm(b);
@@ -1560,7 +1614,9 @@ static void write_checked(mc_backend_t *b, card_t *dst, uint32_t bl, const uint8
         if (memcmp(now, blk(dst, bl) + i * MC_PAGE_SIZE, MC_PAGE_SIZE) != 0)
             die("mismatch", "the card changed while it was in use");
     }
-    int r = b->write_block(b->ctx, bl, data, dst->sb.backup_block1, dst->sb.backup_block2);
+    /* --whole replaces the layout itself, so the old journal blocks are just blocks to overwrite. */
+    int r = opt.whole ? b->write_block(b->ctx, bl, data, 0, 0)
+                      : b->write_block(b->ctx, bl, data, dst->sb.backup_block1, dst->sb.backup_block2);
     if (r)
         die_io(b, r, "writing the card");
     memcpy(blk(dst, bl), data, MC_BLOCK_SIZE);
@@ -1724,21 +1780,23 @@ static void restore(const card_t *img, mc_backend_t *b, uint32_t *written, int *
         superblock_parse(after.d, &after.sb, NULL);
         after.has_sb = sb_valid(&after.sb, c.pages);
     }
-    if (!c.has_sb || !after.has_sb || !same_geometry(img, &c) ||
-        !same_geometry(img, &after) || has_bad_blocks(&c.sb) || has_bad_blocks(&after.sb))
+    if (c.has_sb && (has_bad_blocks(&c.sb) || (after.has_sb && has_bad_blocks(&after.sb))))
+        die("mismatch", "the card has bad blocks");
+    if (!opt.whole && (!c.has_sb || !after.has_sb || !same_geometry(img, &c) || !same_geometry(img, &after)))
         die("mismatch", "the image and the card have different layouts");
     uint8_t *late = need(calloc(c.blocks, 1));
 
     arm(b);
-    *settled = settle_journal(b, &c);
+    *settled = opt.whole ? 0 : settle_journal(b, &c);
     mark_system(img, late);
-    mark_system(&c, late);
+    if (c.has_sb)
+        mark_system(&c, late);
 
     uint32_t total = 0;
     uint8_t *todo = need(calloc(c.blocks, 1));
     for (uint32_t i = 0; i < c.blocks; i++)
-        if (!is_backup_block(&c, i) && (blk_state(&c, i) >= PG_PLAIN ||
-                                        memcmp(blk(&c, i), blk(img, i), MC_BLOCK_SIZE)))
+        if ((opt.whole || !is_backup_block(&c, i)) && (blk_state(&c, i) >= PG_PLAIN ||
+                                                       memcmp(blk(&c, i), blk(img, i), MC_BLOCK_SIZE)))
             total += todo[i] = 1;
     *written = 0;
     progress("write", 0, total);
@@ -1816,7 +1874,7 @@ static void quick_format(mc_backend_t *b, int *settled)
     memset(d, 0, sizeof(d));
     d[0].mode = DF_EXISTS | DF_0400 | DF_DIRECTORY | DF_READ | DF_WRITE | DF_EXECUTE;
     d[0].length = 2;
-    ps2fs_stamp(d[0].created, time(NULL));
+    ps2fs_stamp(d[0].created, ps2fs_now());
     memcpy(d[0].modified, d[0].created, 8);
     d[1] = d[0];
     d[0].name[0] = d[1].name[0] = d[1].name[1] = '.';
@@ -1924,7 +1982,7 @@ static void rebuild(mc_backend_t *b)
 static void cmd_version(char **a)
 {
     (void)a;
-    fputs(",\"name\":\"ps2mc-tool\",\"version\":\"" VERSION "\",\"contract\":1", J);
+    fputs(",\"name\":\"ps3mca-cli\",\"version\":\"" VERSION "\",\"contract\":1", J);
 }
 
 static int has_fmcb(mc_backend_t *b)
@@ -1952,6 +2010,142 @@ static int has_fmcb(mc_backend_t *b)
     }
     free(l.v);
     return found;
+}
+
+/* ---- one file --------------------------------------------------------- */
+
+#define PUT_MAX (1u << 20)
+
+static void sha_hex(const uint8_t *d, size_t n, char out[65])
+{
+    uint8_t h[32];
+    sha256(d, n, h);
+    for (int i = 0; i < 32; i++)
+        snprintf(out + i * 2, 3, "%02x", h[i]);
+}
+
+/* Replace or create one file in an existing folder: written under a temporary name in the same
+ * folder, compared, and only then renamed over the old one, which keeps its attributes. With
+ * --expect-sha it is only replaced if it still holds what the caller last read. */
+static void cmd_put(char **a)
+{
+    char dir[40], tmp[80], path[80], have[65] = "none";
+    const char *p = card_arg(a[1]), *slash;
+    ps2fs_node_t n, d;
+    ps2fs_dirent_t meta;
+    uint32_t total, avail;
+    int r, exists, i;
+    struct stat st;
+
+    while (*p == '/')
+        p++;
+    slash = strchr(p, '/');
+    if (!slash || slash == p || strchr(slash + 1, '/') || (size_t)(slash - p) > 31)
+        die("usage", "give the file as FOLDER/NAME");
+    snprintf(dir, sizeof(dir), "/%.*s", (int)(slash - p), p);
+    valid_new_name(slash + 1, "a file name", 31);
+    snprintf(path, sizeof(path), "%s/%s", dir, slash + 1);
+    if (opt.expect && strcmp(opt.expect, "none") && strlen(opt.expect) != 64)
+        die("usage", "--expect-sha needs 64 hex digits or none");
+
+    int fd = open(a[2], O_RDONLY | O_CLOEXEC);
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        die(errno == ENOENT ? "notfound" : "io", "%s cannot be read", a[2]);
+    if (st.st_size > PUT_MAX)
+        die("unsupported", "%s is larger than 1 MB", a[2]);
+    uint8_t *data = need(malloc((size_t)st.st_size + 1));
+    if (read(fd, data, (size_t)st.st_size) != st.st_size)
+        die("io", "%s could not be read", a[2]);
+    close(fd);
+
+    hw_write_options(a[0], 0);
+    mc_backend_t *b = open_card(a[0], 1);
+    confirm(b);
+    mount_ro(b);
+    if ((r = ps2fs_lookup(dir, &d)))
+        die_io(b, r, "the folder");
+    if (!d.is_dir)
+        die("unsupported", "%s is not a folder", dir + 1);
+    r = ps2fs_lookup(path, &n);
+    if (r && r != -ENOENT)
+        die_io(b, r, "reading the card");
+    exists = r == 0;
+    if (exists && n.is_dir)
+        die("unsupported", "%s is a folder", path + 1);
+    if (exists && !opt.overwrite)
+        die("exists", "%s is already on the card", path + 1);
+    if (exists) {
+        uint64_t done = 0;
+        uint8_t *old = need(malloc(n.de.length + 1ul));
+        if (n.de.length > (uint64_t)mc_page_count(b) * MC_PAGE_SIZE)
+            die("badfs", "the file is larger than the card");
+        read_file(b, &n.de, old, &done, n.de.length, "read");
+        sha_hex(old, n.de.length, have);
+        free(old);
+        meta = n.de;
+    } else {
+        memset(&meta, 0, sizeof(meta));
+        meta.mode = 0x8497;             /* as the PS2 leaves a file it wrote (ps2sdk mcman: 0x8417 + closed + PS2 file) */
+        ps2fs_stamp(meta.created, ps2fs_now());
+    }
+    if (opt.expect && strcmp(opt.expect, have) != 0)
+        die("mismatch", "%s changed since it was read", path + 1);
+    ps2fs_usage(&total, &avail);
+    if (G(b)->err)
+        die_io(b, -EIO, "reading the card");
+    if ((uint64_t)st.st_size / 1024 + 2 > avail)
+        die("space", "not enough free space");
+    for (i = 0; i < 10; i++) {              /* leftovers of earlier power cuts */
+        snprintf(tmp, sizeof(tmp), "%s/~put%d", dir, i);
+        if ((r = ps2fs_lookup(tmp, &d)) == -ENOENT)
+            break;
+        if (r)
+            die_io(b, r, "reading the card");
+    }
+    if (i == 10)
+        die("exists", "delete the old ~put files in %s first", dir + 1);
+    ps2fs_unmount();
+
+    arm(b);
+    mount_rw(b);
+    ps2fs_stamp(meta.modified, ps2fs_now());
+    r = ps2fs_create(tmp, 0);
+    if (!r && st.st_size) {
+        if (!(r = ps2fs_lookup(tmp, &d))) {
+            int w = ps2fs_write(&d, (const char *)data, (size_t)st.st_size, 0);
+            r = w == st.st_size ? 0 : w < 0 ? w : -EIO;
+        }
+    }
+    if (!r)
+        r = ps2fs_set_meta(tmp, &meta);
+    if (!r)
+        r = ps2fs_sync();
+    if (!r && !(opt.no_readback && G(b)->d.hw)) {
+        ps2fs_drop_cache();
+        uint8_t *back = need(malloc((size_t)st.st_size + 1));
+        int got = (r = ps2fs_lookup(tmp, &d)) ? r : ps2fs_read(&d, (char *)back, (size_t)st.st_size, 0);
+        if (!r)
+            r = got != st.st_size || memcmp(back, data, (size_t)st.st_size) ? -EILSEQ : 0;
+        free(back);
+    }
+    if (!r)
+        r = ps2fs_rename(tmp, path, 0);
+    if (r) {
+        int e = G(b)->err;
+        ps2fs_remove(tmp, 0);
+        G(b)->err = e;
+        if (r == -EILSEQ)
+            die("mismatch", "the file read back differently; the old one is unchanged");
+        die_io(b, r, "writing the file");
+    }
+    ps2fs_unmount();
+    close_card(b);
+    sha_hex(data, (size_t)st.st_size, have);
+    free(data);
+    fputs(",\"path\":", J);
+    js(J, path + 1);
+    fprintf(J, ",\"bytes\":%lld,\"replaced\":%s,\"verified\":%s,\"sha256\":\"%s\"", (long long)st.st_size,
+            exists ? "true" : "false", CHECKED, have);
 }
 
 /* ---- speed test ------------------------------------------------------- */
@@ -2653,20 +2847,28 @@ static void w_card(int on, int type)
 }
 
 /* Never outlive whoever asked: an orphan would hold the adaptor for good. */
+#ifndef _WIN32
 static pid_t watch_parent;
+#endif
 
 static int watch_stop(void)
 {
+#ifdef _WIN32
+    return want_stop() || fflush(stdout) != 0;      /* Studio asks over stdin; a closed pipe fails writes */
+#else
     struct pollfd p = { .fd = STDOUT_FILENO };
     return want_stop() || getppid() != watch_parent ||
            (poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLNVAL)));
+#endif
 }
 
 static void cmd_watch(char **a)
 {
     (void)a;
     cancellable = 0;                /* a signal is the normal way to end */
+#ifndef _WIN32
     watch_parent = getppid();
+#endif
     int r = ps3mca_watch(watch_stop, w_adaptor, w_card);
     if (r == -EBUSY)
         die("busy", "the adaptor is in use by another program");
@@ -2686,7 +2888,7 @@ static const struct { const char *name; int args; void (*fn)(char **); const cha
     { "copy",    3, cmd_copy,    "SRC DIR DST [--as NAME] [--overwrite]" },
     { "rm",      2, cmd_rm,      "DST DIR" },
     { "backup",  2, cmd_backup,  "SRC OUT [--format ps2|raw] [--no-verify]" },
-    { "restore", 2, cmd_restore, "IMG DST [--pre-backup FILE]" },
+    { "restore", 2, cmd_restore, "IMG DST [--pre-backup FILE] [--whole]" },
     { "verify",  2, cmd_verify,  "A B" },
     { "check",   1, cmd_check,   "SRC" },
     { "convert", 2, cmd_convert, "IN OUT --format ps2|raw" },
@@ -2694,6 +2896,7 @@ static const struct { const char *name; int args; void (*fn)(char **); const cha
     { "format",  1, cmd_format,  "DST [--pre-backup FILE | --no-pre-backup] [--rebuild]" },
     { "undelete", 2, cmd_undelete, "DST NAME [--pre-backup FILE]" },
     { "sign",    3, cmd_sign,    "hw IN OUT --confirm-id ID" },
+    { "put",     3, cmd_put,     "DST DIR/NAME IN [--overwrite] [--expect-sha SHA|none]" },
     { "speed",   1, cmd_speed,   "hw [--write --confirm-id ID]" },
     { "watch",   0, cmd_watch,   "" },
 };
@@ -2709,18 +2912,22 @@ int main(int argc, char **argv)
         { "--rebuild", NULL, &opt.rebuild },
         { "--no-pre-backup", NULL, &opt.no_pre },
         { "--fast", NULL, &opt.fast },          { "--write", NULL, &opt.write },
-        { "--no-readback", NULL, &opt.no_readback }, { "--verify-card", NULL, &opt.verify_card },
+        { "--no-readback", NULL, &opt.no_readback }, { "--expect-sha", &opt.expect, NULL }, { "--whole", NULL, &opt.whole }, { "--verify-card", NULL, &opt.verify_card },
     };
-    struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
     char *args[8];
     int n = 0, plain_only = 0;
     size_t c;
 
+#ifdef _WIN32
+    compat_on_cancel(on_signal);    /* Ctrl+C, or "q" on stdin from Studio; no signals on Windows */
+#else
+    struct sigaction sa = { .sa_handler = on_signal, .sa_flags = SA_RESTART };
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);       /* losing the reader must not stop a write */
     signal(SIGXFSZ, SIG_IGN);
+#endif
 
     for (int i = 1; i < argc; i++) {
         size_t k = sizeof(opts) / sizeof(opts[0]);
@@ -2751,14 +2958,18 @@ int main(int argc, char **argv)
             break;
     if (!n || c == NCMDS) {
         for (c = 0; c < NCMDS; c++)
-            fprintf(stderr, "ps2mc-tool %s %s\n", cmds[c].name, cmds[c].help);
+            fprintf(stderr, "ps3mca-cli %s %s\n", cmds[c].name, cmds[c].help);
         die("usage", n ? "unknown command %s" : "no command given%s", n ? args[0] : "");
     }
     if (n - 1 != cmds[c].args)
-        die("usage", "usage: ps2mc-tool %s %s", cmds[c].name, cmds[c].help);
+        die("usage", "usage: ps3mca-cli %s %s", cmds[c].name, cmds[c].help);
     opt.formatting = strcmp(cmds[c].name, "format") == 0;
     if (opt.no_pre && (!opt.formatting || opt.pre_backup))
         die("usage", "--no-pre-backup is only for format, and not together with --pre-backup");
+    if (opt.whole && strcmp(cmds[c].name, "restore") != 0)
+        die("usage", "--whole is only for restore");
+    if (opt.expect && strcmp(cmds[c].name, "put") != 0)
+        die("usage", "--expect-sha is only for put");
     if (opt.write && strcmp(cmds[c].name, "speed") != 0)
         die("usage", "--write is only for speed");
     if (opt.fast && strcmp(cmds[c].name, "import") != 0)

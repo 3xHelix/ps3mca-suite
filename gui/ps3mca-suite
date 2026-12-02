@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Launcher for PS3MCA Suite."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+try:
+    import PySide6.QtWidgets  # noqa: F401
+    import numpy  # noqa: F401
+except ImportError as e:
+    sys.exit(f"PS3MCA Suite needs PySide6 and numpy: {e}\n"
+             "Fedora: python3-pyside6 python3-numpy   Others: pip install PySide6 numpy pillow")
+from ps3mca.app import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

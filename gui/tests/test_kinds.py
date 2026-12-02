@@ -1,12 +1,13 @@
 """Read-only kinds of cards in the window, against the fake helper, and the Find list."""
 import os
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel
 
 from tests.harness import Case, ID_A
-from ps2mc import mcp2, ops
-from ps2mc.model import CardInfo
-from ps2mc.ui.mcp2_ui import FindSheet
+from ps3mca import mcp2, ops
+from ps3mca.model import CardInfo
+from ps3mca.ui.mcp2_ui import FindSheet
 
 
 class Kinds(Case):
@@ -21,6 +22,44 @@ class Kinds(Case):
         self.select(self.hw)
         self.spin(30)
 
+    def test_pro2_looks_like_one_and_its_screen_opens_the_manager(self):
+        from PySide6.QtCore import QPointF
+        from PySide6.QtTest import QTest
+        from ps3mca.ui.mcp2_ui import MemCardSheet
+        self.assertFalse(self.hw.is_pro2)
+        self.become(maker="mmce", mmce="8b2700", volatile=True)
+        self.assertTrue(self.hw.is_pro2)
+        st = self.win.inspector.stage
+        st.repaint()
+        self.assertIsNotNone(st._screen)
+        pos = st._screen.center().toPoint()
+        QTest.mouseMove(st, pos)
+        self.spin(20)
+        self.assertTrue(st._hot)
+        self.assertIn("Ctrl+Shift+P", st.toolTip())
+        QTest.mouseClick(st, Qt.MouseButton.LeftButton, pos=pos)
+        self.spin(50)
+        self.assertIsInstance(self.win.overlay.top, MemCardSheet)
+        self.dismiss()
+        QTest.mouseClick(st, Qt.MouseButton.LeftButton, pos=QPointF(5, 5).toPoint())
+        self.spin(30)
+        self.assertFalse(self.win.overlay.active)                 # only the screen opens it
+
+    def test_sidebar_screen_opens_the_manager_too(self):
+        from PySide6.QtTest import QTest
+        from ps3mca.ui.mcp2_ui import MemCardSheet
+        self.become(maker="mmce", mmce="8b2700", volatile=True)
+        tile = self.win.sidebar.tiles["hw"]
+        tile.repaint()
+        self.assertIsNotNone(tile._screen)
+        pos = tile._screen.center().toPoint()
+        QTest.mouseMove(tile, pos)
+        self.spin(20)
+        self.assertIn("Ctrl+Shift+P", tile.toolTip())
+        QTest.mouseClick(tile, Qt.MouseButton.LeftButton, pos=pos)
+        self.spin(50)
+        self.assertIsInstance(self.win.overlay.top, MemCardSheet)
+
     def test_sony_stays_writable(self):
         self.select(self.hw)
         self.assertEqual(self.hw.info.maker_text, "Answers like a Sony card")
@@ -30,8 +69,8 @@ class Kinds(Case):
     def test_texts(self):
         def t(**k):
             return CardInfo({"system": "ps2", **k}).maker_text
-        self.assertEqual(t(maker="mmce", mmce="8b2700"), "MemCard PRO2 (likely)")
-        self.assertEqual(t(maker="mmce", mmce="010200"), "Reports itself as MemCard PRO2")
+        self.assertEqual(t(maker="mmce", mmce="8b2700"), "MemCard Pro2")
+        self.assertEqual(t(maker="mmce", mmce="010200"), "MemCard Pro2")
         self.assertEqual(t(maker="mmce", mmce="010100"), "Reports itself as SD2PSX")
         self.assertEqual(t(maker="mmce", mmce="01ff00"), "Memory card emulator (MMCE)")
         self.assertEqual(t(maker="third-party"), "Third-party card")

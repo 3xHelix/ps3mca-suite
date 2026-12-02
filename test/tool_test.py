@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests for ps2mc-tool. Standard library only; never touches hardware.
+"""Tests for ps3mca-cli. Standard library only; never touches hardware.
 
 usage: tool_test.py [--fuzz N] [--step N] [--card BACKUP.ps2] [-k NAME]
 
 Builds into a temporary directory, with ASan and UBSan:
-  ps2mc-tool   the real thing, only ever run on image files (T refuses `hw`)
+  ps3mca-cli   the real thing, only ever run on image files (T refuses `hw`)
   fake         the same sources against fake_usb.c (simulated adaptor and flash)
                instead of libusb; its hardware source is called `fakehw`
 """
@@ -39,7 +39,7 @@ def build():
     src = lambda *n: [f"{HERE}/../src/{x}.c" for x in n]
     common = src("tool", "ps3mca_backend", "ecc", "superblock", "ps2fs_core", "sha256", "ps1fs")
     jobs = [["gcc", *san, *cflags, *common, *src("file_backend", "cipher", "mecha_emu", "ini", "config", "util"),
-             *usb, "-o", D + "/ps2mc-tool"],
+             *usb, "-o", D + "/ps3mca-cli"],
             ["gcc", *san, *cflags, '-DHW_SRC="fakehw"', "-DPS1_BUSY_US=20", *common, f"{HERE}/fake_usb.c", D + "/fb.o", "-o", D + "/fake"]]
     subprocess.check_call(["gcc", *san, "-Dfwrite=cut_fwrite", "-c", *src("file_backend"), "-o", D + "/fb.o"])
     for p in [subprocess.Popen(j) for j in jobs]:
@@ -74,7 +74,7 @@ def run(binary, args, env=(), timeout=120, sig_after=None, pre=None):
         ok("protocol/sanitizer: " + " ".join(args), False, (r.rc, r.out[-200:], r.err[-900:]))
     return r
 
-def T(*a, **k): return run("ps2mc-tool", a, **k)
+def T(*a, **k): return run("ps3mca-cli", a, **k)
 def good(*a, **k):
     r = T(*a, **k)
     ok("succeeds: " + " ".join(map(str, a)), r.res, (r.code, r.out[-300:], r.err[-200:]))
@@ -629,6 +629,61 @@ def t_watch():
     e, r = ev("200:9,700:15"); ok("watch unplug", e[:4] == [A1, C2, ("adaptor", False, None), C0] and e[-1] == end, e)
     ok("watch busy", h.run("watch", confirm=None, state="busy").code == "busy"); ok("watch touched nothing", sha(h.img) == h0)
 
+def wtmp(b):
+    p = tmp(); wr(p, b); return p
+
+def t_put():
+    img = mkimg(); good("import", img, mkpsu(b"OPL", [(b"conf_opl.cfg", b"theme=old\r\n"), (b"icon.sys", blob(964, 3))]))
+    ent0 = {e["path"]: e for e in good("ls", img)["entries"]}["OPL/conf_opl.cfg"]
+    new, other = wtmp(b"theme=new\r\nvmode=1\r\n"), wtmp(b"x" * 3000)
+    old_sha = hashlib.sha256(b"theme=old\r\n").hexdigest()
+    h0 = sha(img)
+    for args, code in ((("put", img, "OPL/conf_opl.cfg", new), "exists"), (("put", img, "OPL/conf_opl.cfg", new, "--overwrite", "--expect-sha", "0" * 64), "mismatch"),
+                       (("put", img, "OPL/conf_opl.cfg", new, "--overwrite", "--expect-sha", "none"), "mismatch"), (("put", img, "NOPE/x.cfg", new), "notfound"),
+                       (("put", img, "OPL/a/b", new), "usage"), (("put", img, "x.cfg", new), "usage"), (("put", img, "OPL/" + "n" * 40, new), "unsupported"),
+                       (("put", img, "OPL", new), "usage"), (("put", img, "OPL/c", D + "/nofile"), "notfound"), (("put", img, "OPL/c", new, "--expect-sha", "12"), "usage")):
+        bad(code, *args); ok("put refused, untouched " + code, sha(img) == h0)
+    r = good("put", img, "OPL/conf_opl.cfg", new, "--overwrite", "--expect-sha", old_sha)
+    ok("put replaced", r["replaced"] and r["verified"] and r["sha256"] == hashlib.sha256(rd(new)).hexdigest(), r)
+    files = clean("put", img); ok("put content", files.get("/OPL/conf_opl.cfg") == hashlib.sha256(rd(new)).hexdigest() and "/OPL/icon.sys" in files, files)
+    e = {x["path"]: x for x in good("ls", img)["entries"]}
+    ok("put keeps attributes and creation time", e["OPL/conf_opl.cfg"]["mode"] == ent0["mode"] and e["OPL/conf_opl.cfg"]["created"] == ent0["created"], (e["OPL/conf_opl.cfg"], ent0))
+    ok("no temporary file left", not any("~put" in p for p in e))
+    r = good("put", img, "OPL/conf_network.cfg", other, "--expect-sha", "none"); ok("put creates", not r["replaced"])
+    ok("new file mode as the PS2 writes it", {x["path"]: x for x in good("ls", img)["entries"]}["OPL/conf_network.cfg"]["mode"] == 0x8497)
+    ok("put new file", clean("put new", img).get("/OPL/conf_network.cfg") == hashlib.sha256(b"x" * 3000).hexdigest())
+    empty = wtmp(b""); good("put", img, "OPL/empty.cfg", empty); clean("put empty", img)
+    big = wtmp(b"y" * (1 << 20 + 1)); bad("unsupported", "put", img, "OPL/big", big)
+    h = hwcard(); hw = h.copy(); good("import", hw.img, mkpsu(b"SYS-CONF", [(b"FREEMCB.CNF", b"a=1\r\n")]))
+    ok("hw put needs the card id", hw.run("put", "fakehw", "SYS-CONF/FREEMCB.CNF", new, "--overwrite", confirm=None).code == "confirm")
+    ok("hw put wrong card", hw.run("put", "fakehw", "SYS-CONF/FREEMCB.CNF", new, "--overwrite", confirm="0" * 16).code == "confirm")
+    r = hw.run("put", "fakehw", "SYS-CONF/FREEMCB.CNF", new, "--overwrite", vc=False); ok("hw put", r.res and r.res["replaced"] and r.res["verified"], r.out[-300:])
+    r2 = hw.run("put", "fakehw", "SYS-CONF/FREEMCB.CNF", other, "--overwrite", "--no-readback", vc=False); ok("hw put blind", r2.res and r2.res["verified"] is False and r2.reads < r.reads, (r.reads, r2.reads))
+    files = clean("hw put", hw.img); ok("hw put content", files.get("/SYS-CONF/FREEMCB.CNF") == hashlib.sha256(b"x" * 3000).hexdigest() and want(b"KEEP", FILES[:4]).items() <= files.items())
+    hw.drop()
+
+def t_restore_whole():
+    """An image with another layout replaces the whole card only with --whole (FreeMcBoot card images use the
+    console's own layout, which differs from what create makes)."""
+    import struct as st_
+    src = mkimg(fmt="raw"); good("import", src, mkpsu(b"SRC", NEW))
+    raw = bytearray(rd(src)); end = st_.unpack_from("<I", raw, 56)[0]
+    st_.pack_into("<I", raw, 56, end - 40)             # alloc_end: same files, another layout
+    wr(src, bytes(raw)); clean("other layout image", src)
+    other = mkimg(fmt="raw"); good("import", other, mkpsu(b"OTHER", FILES[:3])); h0 = sha(other)
+    bad("mismatch", "restore", src, other, "--pre-backup", tmp())
+    ok("whole: refused without it, untouched", sha(other) == h0)
+    bad("usage", "info", other, "--whole")
+    r = good("restore", src, other, "--pre-backup", tmp(), "--whole")
+    ok("whole restore", r["verified"] and r["blocks_written"] > 0, r)
+    ok("whole: the card is the image, byte for byte", sha(other) == sha(src))
+    clean("whole", other)
+    h = hwcard().copy()
+    r = h.run("restore", src, "fakehw", "--pre-backup", tmp(), "--whole")
+    ok("hw whole restore", r.res and r.res["verified"], r.out[-300:])
+    ok("hw whole: card equals the image", good("verify", h.img, src)["equal"])
+    clean("hw whole", h.img); h.drop()
+
 def t_blind_and_file_verify():
     h = hwcard(); h0 = sha(h.img); pages = os.path.getsize(h.img) // 528
     o1, o2 = tmp(), tmp()
@@ -649,12 +704,12 @@ def t_blind_and_file_verify():
 def t_signal_image():
     img = mkimg(128); o = tmp()
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        p = subprocess.Popen([D + "/ps2mc-tool", "backup", img, o], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"HOME": D + "/home"})
+        p = subprocess.Popen([D + "/ps3mca-cli", "backup", img, o], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"HOME": D + "/home"})
         p.stdout.readline(); p.send_signal(s); out = p.communicate(timeout=60)[0].decode().splitlines()
         ok(f"backup cancelled by {s.name}", json.loads(out[-1]).get("code") == "cancelled" and p.returncode == 1 and not os.path.exists(o), out[-1:])
-    p = subprocess.Popen([D + "/ps2mc-tool", "backup", img, o], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"HOME": D + "/home"})
+    p = subprocess.Popen([D + "/ps3mca-cli", "backup", img, o], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"HOME": D + "/home"})
     ts = [time.time() for l in p.stdout]; p.wait(); ok("progress rate", len(ts) < 12 * (ts[-1] - ts[0]) + 8, len(ts)); os.unlink(o)
-    p = subprocess.Popen([D + "/ps2mc-tool", "import", mkimg(), mkpsu()], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"HOME": D + "/home"})
+    p = subprocess.Popen([D + "/ps3mca-cli", "import", mkimg(), mkpsu()], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"HOME": D + "/home"})
     p.stdout.close(); p.wait(); ok("closed stdout does not stop a write", p.returncode == 0, p.returncode)
 
 try:

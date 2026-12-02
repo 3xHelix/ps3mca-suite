@@ -2,8 +2,8 @@
 from PySide6.QtWidgets import QLabel
 
 from tests.harness import Case
-from ps2mc.ui.overlay import MessageSheet
-from ps2mc.ui.speed_ui import SpeedSheet
+from ps3mca.ui.overlay import MessageSheet
+from ps3mca.ui.speed_ui import SpeedSheet
 
 
 class Speed(Case):

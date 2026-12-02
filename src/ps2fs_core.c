@@ -455,6 +455,12 @@ static void stamp(uint8_t t[8], time_t when)
     memcpy(t, v, 8);
 }
 
+time_t ps2fs_now(void)
+{
+    const char *e = getenv("PS3MCA_NOW");
+    return e && *e ? (time_t)strtoll(e, NULL, 10) : time(NULL);
+}
+
 void ps2fs_stamp(uint8_t t[8], time_t when) { stamp(t, when); }
 
 int ps2fs_set_mtime(ps2fs_node_t *n, time_t t)
@@ -592,7 +598,7 @@ int ps2fs_write(ps2fs_node_t *n, const char *buf, size_t size, off_t off)
         if (done < size && next(&c))
             return -EIO;
     }
-    stamp(n->de.modified, time(NULL));
+    stamp(n->de.modified, ps2fs_now());
     r = put(n);
     return r ? r : (int)done;
 }
@@ -606,7 +612,7 @@ int ps2fs_truncate(ps2fs_node_t *n, off_t size)
         return r;
     if (size < 0 || size > MAX_FILE)
         return -EFBIG;
-    stamp(n->de.modified, time(NULL));
+    stamp(n->de.modified, ps2fs_now());
     if (size > n->de.length)
         return grow(n, (uint32_t)size);
 
@@ -661,7 +667,7 @@ static int new_slot(ps2fs_node_t *d, uint32_t *out)
 
 static int touch_dir(ps2fs_node_t *d)
 {
-    stamp(d->de.modified, time(NULL));
+    stamp(d->de.modified, ps2fs_now());
     return put(d);
 }
 
@@ -684,7 +690,7 @@ int ps2fs_create(const char *path, int is_dir)
     memset(&n, 0, sizeof(n));
     n.de.mode = DF_EXISTS | DF_0400 | DF_READ | DF_WRITE | DF_EXECUTE |
                 (is_dir ? DF_DIRECTORY : DF_FILE | 0x80);
-    stamp(n.de.created, time(NULL));
+    stamp(n.de.created, ps2fs_now());
     memcpy(n.de.modified, n.de.created, 8);
 
     if (is_dir) {
@@ -1137,7 +1143,7 @@ int ps2fs_layout(uint32_t pages, uint8_t **out)
     memset(d, 0, CS);
     d[0].mode = DF_EXISTS | DF_0400 | DF_DIRECTORY | DF_READ | DF_WRITE | DF_EXECUTE;
     d[0].length = 2;
-    stamp(d[0].created, time(NULL));
+    stamp(d[0].created, ps2fs_now());
     memcpy(d[0].modified, d[0].created, 8);
     d[1] = d[0];
     d[0].name[0] = d[1].name[0] = d[1].name[1] = '.';

@@ -167,7 +167,7 @@ int ps1_load(const uint8_t *image, ps1hw_t *h)
 
 int ps1_mount(char *argv0, const char *mnt, int fd)
 {
-    char *fa[] = { argv0, (char *)mnt, "-f", "-s", "-o", "ro,fsname=ps2mc" };
+    char *fa[] = { argv0, (char *)mnt, "-f", "-s", "-o", "ro,fsname=ps3mca" };
     ready_fd = fd;
     return fuse_main(6, fa, &ops, NULL);
 }

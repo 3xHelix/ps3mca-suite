@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Parsers and icon renderer. Headless, no hardware, no files outside this tree are written.
-PS2MC_TEST_CARD=<copy of a .ps2 image> additionally checks every save on a real card."""
+PS3MCA_TEST_CARD=<copy of a .ps2 image> additionally checks every save on a real card."""
 import os
 import random
 import struct
@@ -13,9 +13,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import numpy as np  # noqa: E402
 
-from ps2mc import render3d  # noqa: E402
-from ps2mc.formats import icon_model, icon_sys, psu, titles  # noqa: E402
-from ps2mc.formats.icon_model import IconError  # noqa: E402
+from ps3mca import render3d  # noqa: E402
+from ps3mca.formats import icon_model, icon_sys, psu, titles  # noqa: E402
+from ps3mca.formats.icon_model import IconError  # noqa: E402
 
 # 2022-05-10 15:16:17 UTC is 00:16:17 the next day in Japan.
 WHEN = 1652195777
@@ -518,11 +518,11 @@ class Render(unittest.TestCase):
         self.assertGreater(fps, 10)             # lenient: the test machine may be busy
 
 
-@unittest.skipUnless(os.environ.get("PS2MC_TEST_CARD"), "PS2MC_TEST_CARD not set")
+@unittest.skipUnless(os.environ.get("PS3MCA_TEST_CARD"), "PS3MCA_TEST_CARD not set")
 class RealCard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with open(os.environ["PS2MC_TEST_CARD"], "rb") as f:
+        with open(os.environ["PS3MCA_TEST_CARD"], "rb") as f:
             raw = f.read()
 
         def cluster(c):

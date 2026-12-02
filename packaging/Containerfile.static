@@ -1,4 +1,4 @@
-# Fully static ps2mc-tool and ps2mc-fuse: they run on any x86-64 Linux.
+# Fully static ps3mca-cli and ps3mca-fuse: they run on any x86-64 Linux.
 FROM docker.io/library/alpine:3.20
 RUN apk add --no-cache build-base linux-headers fuse3-dev fuse3-static pkgconf curl
 # libusb without udev (netlink instead), so that nothing has to be loaded at run time

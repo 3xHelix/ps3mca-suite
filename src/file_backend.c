@@ -164,7 +164,11 @@ mc_backend_t *file_backend_open(const char *path, int writable, int ecc)
 
     fc->writable = writable;
     fc->ecc      = ecc;
+#ifdef _WIN32
+    fc->fp       = fopen(path, writable ? "r+bN" : "rbN");    /* N: not inherited; Windows refuses "e" */
+#else
     fc->fp       = fopen(path, writable ? "r+be" : "rbe");
+#endif
     if (!fc->fp) {
         free(fc);
         return NULL;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A fake ps2mc-fuse: records the mount in $FAKE_TOOL_STATE/mounts.json. Mounts nothing."""
+"""A fake ps3mca-fuse: records the mount in $FAKE_TOOL_STATE/mounts.json. Mounts nothing."""
 import json
 import os
 import sys

@@ -65,7 +65,7 @@ The blank channel got the same contents ID, the same as another blank card earli
 Upload test, 2026-12-01: with the PRO2 in the adaptor and Studio open but not polling, a cloud upload ran to the end (seen by the
 user on the device's screen). Not compared with a polling Studio, so it is not proven that polling was what stalled it before.
 
-## Speed, 2026-12-01 (`ps2mc-tool speed hw [--write]`, a Sony card)
+## Speed, 2026-12-01 (`ps3mca-cli speed hw [--write]`, a Sony card)
 Read 6.0 ms per page (83 KB/s, 8 MB in ~98 s). Write with read-back 198 ms per 8 KB block (40 KB/s, ~3 min 22 s). Identical
 through a hub and directly on a front port (USB 1.1, 12 Mb/s, 64-byte packets). Per exchange: 128-byte piece 1.12 ms, 16-byte
 spare 0.33 ms, start/finish/erase steps 0.16-0.23 ms: about 0.17 ms fixed plus 7 µs per byte, i.e. the adaptor's link to the

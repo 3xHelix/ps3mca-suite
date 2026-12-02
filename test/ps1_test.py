@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PS1 tests for ps2mc-tool: image files and a simulated card. Never touches hardware.
+"""PS1 tests for ps3mca-cli: image files and a simulated card. Never touches hardware.
 The parser here is written separately from src/ps1fs.c, from the published format."""
 import concurrent.futures as cf, hashlib, itertools, json, os, random, struct, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__)); D = tempfile.mkdtemp(prefix="ps1test.")

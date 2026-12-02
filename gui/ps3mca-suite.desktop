@@ -1,0 +1,15 @@
+# Template. Replace @GUI@ with the absolute path of this folder before installing:
+#   sed "s|@GUI@|$PWD|g" ps3mca-suite.desktop > ~/.local/share/applications/ps3mca-suite.desktop
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=PS3MCA Suite
+GenericName=Memory Card Manager
+Comment=PlayStation 2 and PS1 memory cards through the PS3 Memory Card Adaptor
+Exec=@GUI@/ps3mca-suite %F
+Icon=@GUI@/ps3mca/assets/app-icon.png
+Terminal=false
+Categories=Utility;FileTools;
+Keywords=ps2;ps1;ps3mca;memory card;save;backup;freemcboot;
+StartupWMClass=ps3mca-suite
+StartupNotify=true

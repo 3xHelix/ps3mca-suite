@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PS3MCA Suite
+Comment=PlayStation 2 and PS1 memory cards through the PS3 Memory Card Adaptor
+Exec=AppRun %F
+Icon=ps3mca-suite
+Categories=Utility;
+Terminal=false
+StartupWMClass=ps3mca-suite

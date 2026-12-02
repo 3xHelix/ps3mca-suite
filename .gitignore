@@ -12,8 +12,8 @@
 *.ini
 # builds
 /build/
-/ps2mc-fuse
-/ps2mc-tool
+/ps3mca-fuse
+/ps3mca-cli
 /gui/tests/fake_ps1_tool
 /gui/tests/fake_ps2_tool
 __pycache__/

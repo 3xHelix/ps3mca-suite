@@ -69,6 +69,8 @@ int  ps2fs_replace_dir(const char *from, const char *to);
 int  ps2fs_set_meta(const char *path, const ps2fs_dirent_t *src);
 void ps2fs_drop_cache(void);   /* re-read from the card; only when all is saved */
 void ps2fs_stamp(uint8_t ts[8], time_t when);
+/* The current time; PS3MCA_NOW (seconds since 1970) fixes it, so that tests can compare images byte for byte. */
+time_t ps2fs_now(void);
 void ps2fs_usage(uint32_t *total, uint32_t *avail);
 time_t ps2fs_time(const uint8_t ts[8]);
 

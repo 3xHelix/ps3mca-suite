@@ -3,6 +3,11 @@ import hashlib
 import http.server
 import json
 import os
+
+from PySide6.QtWidgets import QLabel
+import unittest
+import subprocess
+import shutil
 import threading
 import time
 
@@ -10,14 +15,14 @@ from PySide6.QtCore import QMimeData, Qt, QUrl
 from PySide6.QtTest import QTest
 
 from tests.harness import Case, ID_A, ID_B, mounts, virtual
-from ps2mc import ops, tool
-from ps2mc.settings import data_dir
-from ps2mc.tasks import TaskError
-from ps2mc.ui.main import FormatSheet
-from ps2mc.ui.overlay import ChoiceSheet, ConfirmSheet, MessageSheet
-from ps2mc.ui.settings_ui import FmcbSheet
-from ps2mc.ui.transfer import ConflictSheet
-from ps2mc.ui.wizards import BackupWizard, CloneWizard, RestoreWizard
+from ps3mca import ops, tool
+from ps3mca.settings import data_dir
+from ps3mca.tasks import TaskError
+from ps3mca.ui.main import FormatSheet
+from ps3mca.ui.overlay import ChoiceSheet, ConfirmSheet, MessageSheet
+from ps3mca.ui.settings_ui import FmcbSheet
+from ps3mca.ui.transfer import ConflictSheet
+from ps3mca.ui.wizards import BackupWizard, CloneWizard, RestoreWizard
 
 
 def confirm(sheet):
@@ -1160,7 +1165,7 @@ class Adopt(Case):
 
 class Foreign(Case):
     def before(self):
-        self.probe.daemons = [(77, "hw", "")]          # e.g. `ps2mc-fuse -d backup.ps2 hw`
+        self.probe.daemons = [(77, "hw", "")]          # e.g. `ps3mca-fuse -d backup.ps2 hw`
 
     def test_another_program_has_the_card(self):
         self.spin(300)
@@ -1190,11 +1195,11 @@ class ForeignTool(Case):
 
 class MissingTool(Case):
     def before(self):
-        os.environ["PS2MC_TOOL"] = os.path.join(self.dir, "nope")
+        os.environ["PS3MCA_TOOL"] = os.path.join(self.dir, "nope")
         self.card = False
 
     def test_explains(self):
-        self.assertEqual(self.win.contents.state.title.text(), "ps2mc-tool was not found")
+        self.assertEqual(self.win.contents.state.title.text(), "ps3mca-cli was not found")
         self.studio.run(ops.make_create(self.studio, self.dir + "/x.ps2", 8, "ps2"))
         self.assertEqual(self.finish().code, "notstarted")
 
@@ -1339,7 +1344,7 @@ class Transfers(Case):
     def test_drag_from_a_changed_card_is_refused(self):
         img = self.studio.devices[1]
         m = QMimeData()
-        m.setData("application/x-ps2mc-saves", json.dumps(
+        m.setData("application/x-ps3mca-saves", json.dumps(
             {"key": "hw", "generation": self.hw.generation, "names": [self.hw.saves[0].name]}).encode())
         self.hw.bump()
         self.win.drop_on(img, m)
@@ -1347,7 +1352,7 @@ class Transfers(Case):
         self.assertFalse(self.win.overlay.active)
         self.assertEqual(self.calls("copy"), [])
         for junk in (b"", b"{", b"[]", b'{"key":5}', b'{"key":"hw","names":5,"generation":0}'):
-            m.setData("application/x-ps2mc-saves", junk)
+            m.setData("application/x-ps3mca-saves", junk)
             self.win.drop_on(img, m)
 
     def test_dual_pane(self):
@@ -1471,86 +1476,78 @@ class _Server(http.server.BaseHTTPRequestHandler):
         pass
 
 
+@unittest.skipUnless(shutil.which("7z") or shutil.which("7za"), "7-Zip is not installed")
 class FreeMcBoot(Case):
+    """Tools > FreeMcBoot: the USB Installer and the Apps package, pinned by checksum, from a local server."""
+
     def before(self):
+        from ps3mca import fmcb
         _Server.routes, _Server.hits = {}, []
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Server)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-        self.base = f"http://127.0.0.1:{self.srv.server_port}"
-        os.environ["PS2MC_FMCB_API"] = self.base + "/rel"
+        os.environ["PS3MCA_FMCB_BASE"] = f"http://127.0.0.1:{self.srv.server_port}/"
+        src = os.path.join(self.dir, "src", "FMCBinst-test", "INSTALL")
+        os.makedirs(src)
+        with open(os.path.join(src, "README.txt"), "w") as f:
+            f.write("package")
+        arc = os.path.join(self.dir, "FMCB-1966.7z")
+        subprocess.run([shutil.which("7z") or shutil.which("7za"), "a", "-bd", arc, "FMCBinst-test"],
+                       cwd=os.path.join(self.dir, "src"), capture_output=True, check=True)
+        with open(arc, "rb") as f:
+            self.arc = f.read()
+        self.saved = fmcb.INSTALLERS, fmcb.APPS
+        fmcb.INSTALLERS = [("1.966", "FMCB-1966.7z", len(self.arc), hashlib.sha256(self.arc).hexdigest()),
+                           ("1.965", "FMCB-1965.7z", len(self.arc), "0" * 64)]
+        _Server.routes = {"/latest/FMCB-1966.7z": self.arc, "/latest/FMCB-1965.7z": self.arc}
+        shutil.rmtree(os.path.dirname(os.path.dirname(fmcb.download_path("latest", "x"))), ignore_errors=True)
 
     def tearDown(self):
+        from ps3mca import fmcb
+        fmcb.INSTALLERS, fmcb.APPS = self.saved
         self.srv.shutdown()
         self.srv.server_close()
         super().tearDown()
 
-    def release(self, data=b"installer" * 100, size=None, sha=None, name="FMCB-1.966.7z", path="/f"):
-        _Server.routes["/rel"] = json.dumps([{"tag_name": "v1/../x", "name": "Release", "body": "<b>notes</b>",
-                                              "published_at": "2026-01-01T00:00:00Z", "assets": [{
-                                                  "name": name, "size": size or len(data),
-                                                  "digest": "sha256:" + (sha or hashlib.sha256(data).hexdigest()),
-                                                  "browser_download_url": self.base + path}]}]).encode()
-        _Server.routes["/f"] = data
-
     def open(self):
         self.win.a["fmcb"].trigger()
-        s = self.sheet
-        self.assertIsInstance(s, FmcbSheet)
-        self.spin(100)
-        self.assertEqual(_Server.hits, [])              # only on click
-        s.b_check.click()
-        self.until(lambda: s.fetch is None)
-        return s
+        return self.sheet
 
-    def files(self):
-        return [f for _, _, fs in os.walk(os.path.join(data_dir(), "freemcboot")) for f in fs]
-
-    def get(self, s):
-        before = self.files()
-        s.download(s.releases[0]["assets"][0], s.releases[0]["tag"])
-        self.until(lambda: s.fetch is None)
-        self.spin(20)
-        return [f for f in self.files() if f not in before]
-
-    def test_download(self):
-        self.release(name="good.7z")
+    def test_nothing_until_asked_and_notes(self):
         s = self.open()
-        self.assertEqual(s.notes.toPlainText(), "<b>notes</b>")
-        self.assertEqual(self.get(s), ["good.7z"])
-        self.assertIn("matches the published checksum", s.msg.text())
-        self.assertIn(hashlib.sha256(b"installer" * 100).hexdigest(), s.msg.text())
+        self.assertEqual(_Server.hits, [])
+        t = " ".join(x.text() for x in s.findChildren(QLabel))
+        for x in ("USB Installer", "Needed to install FreeMcBoot on a card", "Prebuilt memory card for use with the "
+                  "MemCard PRO2", "Apps package"):
+            self.assertIn(x, t)
 
-    def test_bad_downloads_are_discarded(self):
-        for kw in ({"sha": "0" * 64}, {"size": 5}, {"size": 5000}, {"path": "/missing"}):
-            self.release(name="bad.7z", **kw)
-            self.win.a["fmcb"].trigger()
-            s = self.sheet
-            s.check()
-            self.until(lambda: s.fetch is None)
-            self.assertEqual(self.get(s), [], kw)
-            self.dismiss()
-
-    def test_redirects_and_names(self):
-        self.release(name="../../../evil", path="/r")
-        _Server.routes["/r"] = "https://evil.example/x"
+    def test_download_unpack_and_use(self):
         s = self.open()
-        self.assertEqual(self.get(s), [])
-        self.assertIn("unexpected address", s.msg.text())
+        s.installer.b_get.click()
+        self.until(lambda: s.installer.fetch is None)
+        self.assertEqual(_Server.hits, ["/latest/FMCB-1966.7z"])
+        self.assertTrue(s.installer.have())
+        self.assertTrue(self.finish().ok, self.studio.history[0].outcome)        # unpacked straight away
+        d = s.installer.unpacked()
+        self.assertTrue(d and os.path.isfile(os.path.join(d, "FMCBinst-test", "INSTALL", "README.txt")))
+        self.assertIn("Unpacked", s.installer.msg.text())
+        self.assertFalse([n for n in os.listdir(os.path.dirname(d)) if ".part-" in n])
 
-    def test_offline_and_garbage(self):
-        _Server.routes["/rel"] = b"\xff not json"
+    def test_wrong_checksum_discarded(self):
         s = self.open()
-        self.assertIn("No release information", s.msg.text())
-        self.assertEqual(s.releases, [])
+        s.installer.ver.setCurrentIndex(1)
+        s.installer.b_get.click()
+        self.until(lambda: s.installer.fetch is None)
+        self.assertIn("does not match", s.installer.msg.text())
+        self.assertFalse(os.path.exists(s.installer.path()))
 
     def test_close_aborts(self):
-        self.release()
-        self.win.a["fmcb"].trigger()
-        s = self.sheet
-        s.check()
+        _Server.routes["/latest/FMCB-1966.7z"] = "http://127.0.0.1:9/never"          # a redirect that goes nowhere
+        s = self.open()
+        s.installer.b_get.click()
         s.dismiss()
         self.spin(50)
         self.assertFalse(self.win.overlay.active)
+        self.assertIsNone(s.installer.fetch)
 
 
 class Arbiter(Case):

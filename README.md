@@ -1,20 +1,20 @@
-# ps3mca-suite
+# PS3MCA Suite
 
-Manage PlayStation 2 and PlayStation 1 memory cards on Linux, through Sony's **PS3 Memory Card Adaptor**
+Manage PlayStation 2 and PlayStation 1 memory cards on Linux and Windows 11, through Sony's **PS3 Memory Card Adaptor**
 (the USB reader sold for the PS3, model CECHZM1).
 
-![ps2mc Studio](docs/img/studio.png)
+![PS3MCA Suite](docs/img/studio.png)
 
-It includes three programs:
+It is made of three programs:
 
 | Program | What it is |
 |---|---|
-| **ps2mc Studio** | A desktop app: browse saves with their 3D icons, back up, restore, copy and format cards |
-| **ps2mc-tool** | The command line helper that does all the reading and writing (Studio uses it too) |
-| **ps2mc-fuse** | Mounts a card, or a card image, as an ordinary folder |
+| **PS3MCA Suite** (the app) | A desktop app: browse saves with their 3D icons, back up, restore, copy and format cards |
+| **ps3mca-cli** | The command line helper that does all the reading and writing (the app uses it too) |
+| **ps3mca-fuse** | Mounts a card, or a card image, as an ordinary folder |
 
 > **Status: beta.** It is well tested against images and simulated hardware, but has only been used on a handful of real
-> cards. Back up a card before you change it. Studio does this for you before every risky step.
+> cards. Back up a card before you change it. The app does this for you before every risky step.
 
 ## What it can do
 
@@ -25,6 +25,8 @@ It includes three programs:
 - **PS1 cards**: everything above except FreeMcBoot, plus recovering deleted saves
 - **Card images**: PCSX2 `.ps2`, OPL `.vmc`, MemCard PRO2 `.mc2`, and PS1 `.mcr` / `.mcd` (`.gme`, `.mem`, `.vgs`, `.psx` can be read)
 - **MemCard PRO2**: manage its virtual cards over the network, and work on the card files of its SD card
+- **PS2 settings editor** for OPL (display, devices, network share), FreeMcBoot (buttons, menu) and uLaunchELF,
+  checked against what each program accepts
 - **Speed test** to see how fast the adaptor reads and writes
 
 ## Supported cards
@@ -41,14 +43,19 @@ It includes three programs:
 
 ### 1. Get it
 
-**AppImage (easiest):** download `PS2MC-Studio-<version>-x86_64.AppImage` from the Releases page, then:
+**AppImage (easiest):** download `PS3MCA-Suite-<version>-x86_64.AppImage` from the Releases page, then:
 
 ```sh
-chmod +x PS2MC-Studio-*.AppImage
-./PS2MC-Studio-*.AppImage
+chmod +x PS3MCA-Suite-*.AppImage
+./PS3MCA-Suite-*.AppImage
 ```
 
 It contains everything it needs and runs on Linux from about 2022 onward: Ubuntu 22.04+, Debian 12+, Fedora, Arch.
+
+**Windows 11 (x64):** download `PS3MCA-Suite-<version>-setup.exe` and run it. It installs for your user only (no
+administrator rights) and, on its last page, offers to set up the adaptor's USB driver with Zadig (included): choose
+the device `054C 02EA`, choose WinUSB, press Install Driver. A portable `…-windows-x64.zip` is also available.
+Mounting a card as a drive letter is not available on Windows yet.
 
 **From source:**
 
@@ -57,7 +64,7 @@ Fedora:
 ```sh
 sudo dnf install gcc make pkgconf fuse3-devel libusb1-devel python3-pyside6 python3-numpy python3-pillow
 make
-gui/ps2mc-studio
+gui/ps3mca-suite
 ```
 
 Debian / Ubuntu (Python packages from PyPI, in a virtual environment):
@@ -65,11 +72,11 @@ Debian / Ubuntu (Python packages from PyPI, in a virtual environment):
 ```sh
 sudo apt install build-essential pkg-config libfuse3-dev libusb-1.0-0-dev fuse3 python3-venv
 make
-python3 -m venv ~/.venvs/ps2mc && ~/.venvs/ps2mc/bin/pip install PySide6 numpy pillow
-~/.venvs/ps2mc/bin/python gui/ps2mc-studio
+python3 -m venv ~/.venvs/ps3mca && ~/.venvs/ps3mca/bin/pip install PySide6 numpy pillow
+~/.venvs/ps3mca/bin/python gui/ps3mca-suite
 ```
 
-Studio needs PySide6 6.8 or newer and finds the programs built by `make` in the project folder.
+The app needs PySide6 6.8 or newer and finds the programs built by `make` in the project folder.
 
 ### 2. Allow access to the adaptor
 
@@ -85,7 +92,7 @@ Then unplug the adaptor and plug it in again.
 ### 3. Add MagicGate keys (for official cards)
 
 Official Sony PS2 cards answer nothing until the reader logs in with MagicGate keys. **No keys are included.** Put
-yours in `~/.config/ps2mc-fuse/ps3mca.ini` (or `~/ps3mca.ini`) and keep the file private (`chmod 600`):
+yours in `~/.config/ps3mca/ps3mca.ini` (or `~/ps3mca.ini`) and keep the file private (`chmod 600`):
 
 ```ini
 [ps3mca]
@@ -108,14 +115,14 @@ PS1 cards and images need no keys.
 ### 4. Try it without a card
 
 ```sh
-gui/ps2mc-studio --demo
+gui/ps3mca-suite --demo
 ```
 
 Demo mode shows made-up cards and touches no hardware and no files.
 
-## Using Studio
+## Using the app
 
-Plug in the adaptor, insert a card, and Studio reads it. From there:
+Plug in the adaptor, insert a card, and the app reads it. From there:
 
 | To… | Use |
 |---|---|
@@ -126,8 +133,9 @@ Plug in the adaptor, insert a card, and Studio reads it. From there:
 | Install FreeMcBoot | **Tools → FreeMcBoot…** |
 | Work on a MemCard PRO2's SD card | **File → Open MemCard PRO2 SD Card…** |
 | See how fast reading and writing is | **Tools → Speed Test…** |
+| Change OPL, FreeMcBoot and uLaunchELF settings | **Tools → PS2 Settings…** (see [docs/PS2_SETTINGS.md](docs/PS2_SETTINGS.md)) |
 
-Studio asks before anything is written, names the exact card, and for risky steps (restore, format, FreeMcBoot) makes a
+The app asks before anything is written, names the exact card, and for risky steps (restore, format, FreeMcBoot) makes a
 verified backup first. Backups go to `~/Documents/PS2 Backups` unless you change it in Settings.
 
 **Faster, with less checking** (Settings → Cards):
@@ -139,25 +147,25 @@ verified backup first. Backups go to `~/Documents/PS2 Backups` unless you change
 ## Command line
 
 ```sh
-ps2mc-tool info hw                       # what card is in the adaptor
-ps2mc-tool ls hw                         # list its saves
-ps2mc-tool backup hw my-card.ps2         # whole card to a file, verified
-ps2mc-tool export hw BASLUS-20001 save.psu
-ps2mc-tool import my-card.ps2 save.psu   # into an image
-ps2mc-tool speed hw                      # how fast the adaptor reads
+ps3mca-cli info hw                       # what card is in the adaptor
+ps3mca-cli ls hw                         # list its saves
+ps3mca-cli backup hw my-card.ps2         # whole card to a file, verified
+ps3mca-cli export hw BASLUS-20001 save.psu
+ps3mca-cli import my-card.ps2 save.psu   # into an image
+ps3mca-cli speed hw                      # how fast the adaptor reads
 ```
 
 `hw` means the card in the adaptor; anything else is an image file. Commands that write to a card need
-`--confirm-id ID` (from `info`), and restore and format also need `--pre-backup FILE`. Run `ps2mc-tool` with no
+`--confirm-id ID` (from `info`), and restore and format also need `--pre-backup FILE`. Run `ps3mca-cli` with no
 arguments for the full list. Output is JSON, one line per event.
 
 **Mount a card as a folder:**
 
 ```sh
-ps2mc-fuse -o ro hw ~/ps2card            # read-only
-ps2mc-fuse hw ~/ps2card                  # read-write
-ps2mc-fuse card.ps2 ~/ps2card            # an image
-fusermount3 -u ~/ps2card                 # always unmount before unplugging
+ps3mca-fuse -o ro hw ~/ps3mca-card            # read-only
+ps3mca-fuse hw ~/ps3mca-card                  # read-write
+ps3mca-fuse card.ps2 ~/ps3mca-card            # an image
+fusermount3 -u ~/ps3mca-card                 # always unmount before unplugging
 ```
 
 ## How your data is protected
@@ -174,13 +182,13 @@ fusermount3 -u ~/ps2card                 # always unmount before unplugging
 - FreeMcBoot is signed for one physical card. A copy on another card will not boot. Install it on each card instead.
 - Third-party PS2 cards are read-only: they erase in larger blocks than the format expects.
 - Names on PS2 cards: at most 31 plain ASCII characters, without `?` or `*`.
-- Not available on Windows yet.
+- Windows: mounting a card as a drive letter is not available yet; everything else works.
 
 ## More documentation
 
 - [docs/CARD_KINDS.md](docs/CARD_KINDS.md): how the different kinds of cards behave, including measured speeds
 - [docs/PS1_SUPPORT.md](docs/PS1_SUPPORT.md): PS1 cards in detail
-- [docs/GUI_CONTRACT.md](docs/GUI_CONTRACT.md): how Studio talks to `ps2mc-tool`
+- [docs/GUI_CONTRACT.md](docs/GUI_CONTRACT.md): how the app talks to `ps3mca-cli`
 - [packaging/README.md](packaging/README.md): building the AppImage and release files
 - [DEVLOG.md](DEVLOG.md): development notes
 

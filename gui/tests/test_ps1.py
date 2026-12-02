@@ -12,11 +12,11 @@ import unittest
 from PySide6.QtWidgets import QLabel
 
 from tests.harness import Case, HERE
-from ps2mc import ops
-from ps2mc.formats import ps1
-from ps2mc.ui.main import FormatSheet
-from ps2mc.ui.overlay import ConfirmSheet
-from ps2mc.ui.wizards import BackupWizard, RestoreWizard
+from ps3mca import ops
+from ps3mca.formats import ps1
+from ps3mca.ui.main import FormatSheet
+from ps3mca.ui.overlay import ConfirmSheet
+from ps3mca.ui.wizards import BackupWizard, RestoreWizard
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
 TOOL = os.path.join(HERE, "fake_ps1_tool")
@@ -52,7 +52,7 @@ class Ps1(Case):
 
     def before(self):
         self.img = os.path.join(self.dir, "fakecard")
-        os.environ.update(PS2MC_TOOL=TOOL, FAKE_STATE="ps1", FAKE_CARD=self.img)
+        os.environ.update(PS3MCA_TOOL=TOOL, FAKE_STATE="ps1", FAKE_CARD=self.img)
         subprocess.check_call([TOOL, "create", self.img, "--size", "ps1"], stdout=subprocess.DEVNULL)
         for n, k in (("BASCUS-94163FF7-S01", 1), ("BASLUS-00594METAL", 3)):
             subprocess.check_call([TOOL, "import", self.img, self.file(n, k)], stdout=subprocess.DEVNULL)

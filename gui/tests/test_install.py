@@ -8,9 +8,9 @@ import unittest
 from PySide6.QtWidgets import QLabel
 
 from tests.harness import Case, HERE, virtual
-from ps2mc import fmcb, ops
-from ps2mc.formats import psu
-from ps2mc.ui.settings_ui import FmcbSheet
+from ps3mca import fmcb, ops
+from ps3mca.formats import psu
+from ps3mca.ui.settings_ui import FmcbSheet
 
 ROOT = os.path.dirname(os.path.dirname(HERE))
 TOOL = os.path.join(HERE, "fake_ps2_tool")
@@ -56,7 +56,7 @@ class Base(Case):
         keys = os.path.join(self.dir, "keys")
         open(keys, "w").close()
         self.settings.set(keys_path=keys)
-        os.environ.update(PS2MC_TOOL=TOOL, FAKE_CARD=self.img, FAKE_KIND=self.kind)
+        os.environ.update(PS3MCA_TOOL=TOOL, FAKE_CARD=self.img, FAKE_KIND=self.kind)
         subprocess.check_call([TOOL, "create", self.img, "--size", "8", "--format", "ps2"], stdout=subprocess.DEVNULL)
         subprocess.check_call([TOOL, "import", self.img, self.file("BASLUS-1")], stdout=subprocess.DEVNULL)
 
@@ -183,7 +183,7 @@ class Emulator(Base):
     kind = "mmce"
 
     def test_write_flow(self):
-        self.assertEqual(self.hw.info.maker_text, "MemCard PRO2 (likely)")
+        self.assertEqual(self.hw.info.maker_text, "MemCard Pro2")
         self.assertTrue(self.hw.info.volatile and not self.hw.info.readonly)
         before, first = self.data(), self.hw.card_id
         self.win.start_import(self.hw, [self.file("BASLUS-2"), self.file("BASLUS-3")])

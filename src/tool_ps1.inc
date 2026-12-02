@@ -1,4 +1,4 @@
-/* tool_ps1.inc - the PS1 half of ps2mc-tool, included by tool.c.
+/* tool_ps1.inc - the PS1 half of ps3mca-cli, included by tool.c.
  *
  * A PS1 card has no ID. Its "card_id" is a fingerprint of its whole contents, so
  * --confirm-id means "exactly what I was shown". Every write to a physical card
@@ -67,6 +67,7 @@ static void p1_read_some(p1_t *c, uint32_t s, uint32_t n)
 
 static void p1_ident(p1_t *c)
 {
+    /* Part of every PS1 card ID: never change it, or all IDs change. */
     static const char label[] = "ps2mc ps1 contents 1";
     uint8_t h[32];
     sha256_t s;

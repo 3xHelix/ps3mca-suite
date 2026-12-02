@@ -1,4 +1,4 @@
-# Makefile for ps2mc-fuse
+# Makefile for ps3mca-fuse
 #
 # Dependencies (Debian/Ubuntu):
 #   sudo apt install libfuse3-dev libusb-1.0-0-dev pkg-config build-essential
@@ -18,8 +18,8 @@ LDFLAGS := $(shell pkg-config --libs fuse3) \
 
 SRC_DIR := src
 BUILD_DIR := build
-TARGET  := ps2mc-fuse
-TOOL    := ps2mc-tool
+TARGET  := ps3mca-fuse
+TOOL    := ps3mca-cli
 
 SOURCES := $(SRC_DIR)/main.c \
            $(SRC_DIR)/file_backend.c \

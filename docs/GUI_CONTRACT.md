@@ -1,12 +1,12 @@
 # GUI architecture contract
 
-App name: "ps2mc Studio". Python 3 + PySide6 (QtWidgets), numpy, Pillow; nothing
-else. Run: `gui/ps2mc-studio`. No Sony logos, artwork or sounds.
+App name: "PS3MCA Suite" (earlier "ps2mc Studio"). Python 3 + PySide6 (QtWidgets), numpy, Pillow; nothing
+else. Run: `gui/ps3mca-suite`. No Sony logos, artwork or sounds.
 
 ## Safety rules (everyone, no exceptions)
-- The user's PHYSICAL CARD is irreplaceable and may be mounted at ~/ps2card.
+- The user's PHYSICAL CARD is irreplaceable and may be mounted at ~/ps3mca-card.
   During development NEVER: run any binary with source `hw`, open USB 054c:02ea,
-  mount/unmount ~/ps2card, signal a ps2mc-fuse you did not start, or read
+  mount/unmount ~/ps3mca-card, signal a ps3mca-fuse you did not start, or read
   ~/ps3mca.ini. Test only on images in a mktemp dir. `backups/*.ps2` are
   read-only originals: copy them first, chmod the copy. Never write to backups/.
 - Build into your own temp dir (copy the tree or override BUILD_DIR/TARGET).
@@ -17,12 +17,12 @@ else. Run: `gui/ps2mc-studio`. No Sony logos, artwork or sounds.
 
 ## Ownership
 - Agent A: src/tool.c, src/*.c edits needed for it, Makefile, test/tool_test.py
-- Agent B: gui/ps2mc/formats/*.py (psu, icon_sys, icon_model, titles), gui/ps2mc/render3d.py,
+- Agent B: gui/ps3mca/formats/*.py (psu, icon_sys, icon_model, titles), gui/ps3mca/render3d.py,
   gui/tests/test_formats.py
 - Agent C: everything else in gui/
 
-## ps2mc-tool (Agent A)
-`ps2mc-tool CMD [opts] SRC ...`; SRC/DST is `hw` or an image path. stdout is JSON
+## ps3mca-cli (Agent A)
+`ps3mca-cli CMD [opts] SRC ...`; SRC/DST is `hw` or an image path. stdout is JSON
 lines, flushed; human text on stderr. Last line is exactly one of
   {"ev":"result", ...}            exit 0
   {"ev":"error","code":C,"msg":M} exit 1
@@ -82,11 +82,11 @@ file_backend takes flock (EX writable, SH read-only, non-blocking -> busy).
 
 ## UI (Agent C): see the spec in docs/GUI_SPEC.md
 The UI reaches cards only through:
-  ToolBackend - QProcess on ps2mc-tool (never a shell), one hw process at a time, queue;
+  ToolBackend - QProcess on ps3mca-cli (never a shell), one hw process at a time, queue;
                 `watch` is stopped and waited for before any other hw command or mount, and
                 restarted after.
   MountBackend - the mounted folder, for saves while mounted. Mount/unmount reuse the logic in
-                desktop/ps2card (fusermount3 -u only, never -z; wait for the daemon).
+                desktop/ps3mca-card (fusermount3 -u only, never -z; wait for the daemon).
   DemoBackend - `--demo` fixtures for screenshots and tests (no hardware).
 At startup never mount, write, or claim hw if a mount of it already exists: adopt it.
 

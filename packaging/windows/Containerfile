@@ -1,0 +1,8 @@
+# Windows x64 builds of ps3mca-cli: MinGW-w64 on Fedora, libusb 1.0.27 built static from its release tarball.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y -q install mingw64-gcc mingw64-winpthreads-static make bzip2 curl file >/dev/null && dnf clean all
+RUN cd /tmp && curl -sSfLO https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.tar.bz2 \
+ && echo "ffaa41d741a8a3bee244ac8e54a72ea05bf2879663c098c82fc5757853441575  libusb-1.0.27.tar.bz2" | sha256sum -c - \
+ && tar xjf libusb-1.0.27.tar.bz2 && cd libusb-1.0.27 \
+ && ./configure -q --host=x86_64-w64-mingw32 --prefix=/opt/w64 --enable-static --disable-shared \
+ && make -s -j8 install && rm -rf /tmp/libusb*

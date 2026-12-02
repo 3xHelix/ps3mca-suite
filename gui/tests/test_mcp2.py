@@ -10,9 +10,9 @@ from PySide6.QtWidgets import QLabel
 from PySide6.QtWebSockets import QWebSocketServer
 
 from tests.harness import Case
-from ps2mc import guard, mcp2
-from ps2mc.ui.mcp2_ui import MemCardSheet, NameSheet
-from ps2mc.ui.overlay import ConfirmSheet
+from ps3mca import guard, mcp2
+from ps3mca.ui.mcp2_ui import MemCardSheet, NameSheet
+from ps3mca.ui.overlay import ConfirmSheet
 
 DEV = "0123456789ab"
 
@@ -146,6 +146,40 @@ class Mcp2(Case):
         self.idle()
         self.assertEqual(self.r.named("mount"), [("POST", "mount", {"gameID": "MemoryCard7", "listMode": "PS2"})])
         self.until(lambda: "in use" in self.w.list.item(6).text())
+
+    def test_switching_reads_the_card_again(self):
+        self.assertEqual((self.win.PRO2_SETTLE_MS, self.win.PRO2_RESCAN_MS), (3000, 1000))
+        self.win.PRO2_SETTLE_MS, self.win.PRO2_RESCAN_MS = 60, 40
+        self.online()
+        t0 = self.hw.load_token
+        self.pick("MemoryCard7")
+        self.w.b["mount"].click()
+        self.yes()
+        self.idle()
+        self.assertTrue(any("read again" in str(t) for t in self.toasts))
+        self.assertEqual(self.hw.load_token, t0)                    # not before the switch has settled
+        self.until(lambda: self.hw.load_token > t0)
+        self.settle()
+        t1 = self.hw.load_token
+        for _ in range(2):                                          # two quick switches: read once
+            self.w._channel("2" if _ else "3")
+            self.yes()
+            self.idle()
+        self.until(lambda: self.hw.load_token > t1)
+        self.settle()
+        self.spin(300)
+        self.assertEqual(self.hw.load_token, t1 + 1)
+
+    def test_other_commands_do_not_read_again(self):
+        self.win.PRO2_SETTLE_MS, self.win.PRO2_RESCAN_MS = 20, 20
+        self.online()
+        t0 = self.hw.load_token
+        self.pick("MemoryCard7")
+        self.w.b["boot"].click()
+        self.yes()
+        self.idle()
+        self.spin(300)
+        self.assertEqual(self.hw.load_token, t0)
 
     def test_delete_is_typed_and_never_for_the_card_in_use(self):
         self.online()

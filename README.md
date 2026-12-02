@@ -3,7 +3,7 @@
 Manage PlayStation 2 and PlayStation 1 memory cards on Linux and Windows 11, through Sony's **PS3 Memory Card Adaptor**
 (the USB reader sold for the PS3, model CECHZM1).
 
-![PS3MCA Suite](docs/img/studio.png)
+![PS3MCA Suite reading a MemCard Pro2 with FreeMcBoot](docs/img/main.png)
 
 It is made of three programs:
 
@@ -28,6 +28,14 @@ It is made of three programs:
 - **PS2 settings editor** for OPL (display, devices, network share), FreeMcBoot (buttons, menu) and uLaunchELF,
   checked against what each program accepts
 - **Speed test** to see how fast the adaptor reads and writes
+
+## Screenshots
+
+All taken from a real card: a MemCard Pro2 with FreeMcBoot 1.966, in the adaptor.
+
+| Card details | PS2 Settings: FreeMcBoot | PS2 Settings: OPL |
+|---|---|---|
+| [![Card details](docs/img/details.png)](docs/img/details.png) | [![FreeMcBoot settings](docs/img/ps2-settings-fmcb.png)](docs/img/ps2-settings-fmcb.png) | [![OPL settings](docs/img/ps2-settings-opl.png)](docs/img/ps2-settings-opl.png) |
 
 ## Supported cards
 

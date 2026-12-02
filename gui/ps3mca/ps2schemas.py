@@ -357,7 +357,7 @@ SPECS.insert(3, Spec(
     hidden_prefix=("name_OSDSYS_ITEM_", "path1_OSDSYS_ITEM_", "path2_OSDSYS_ITEM_", "path3_OSDSYS_ITEM_"),
     warnings=[("warn", "If the console ever stops at a black screen after a change: hold START+R1 at power-on with "
                "RESCUE.ELF on a USB drive, or put a working FREEMCB.CNF on the USB drive, which is read first. "
-               "Keep the backup Studio makes.", "If something goes wrong"),
+               "Keep the backup the app makes.", "If something goes wrong"),
               ("info", "FreeMcBoot's own configurator (FMCB_CFG) rewrites this file and drops items above 100 and "
                "third choices without a second one.", "FMCB_CFG")],
     save_notes=[("info", "Takes effect at the next power-on.", "FreeMcBoot")],

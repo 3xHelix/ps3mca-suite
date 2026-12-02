@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PS2MC Studio
+Comment=Manage PlayStation memory cards
+Exec=AppRun %F
+Icon=ps2mc-studio
+Categories=Utility;Game;
+Terminal=false

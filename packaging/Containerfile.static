@@ -1,0 +1,8 @@
+# Fully static ps2mc-tool and ps2mc-fuse: they run on any x86-64 Linux.
+FROM docker.io/library/alpine:3.20
+RUN apk add --no-cache build-base linux-headers fuse3-dev fuse3-static pkgconf curl
+# libusb without udev (netlink instead), so that nothing has to be loaded at run time
+RUN cd /tmp && curl -sSfLO https://github.com/libusb/libusb/releases/download/v1.0.27/libusb-1.0.27.tar.bz2 \
+ && echo "ffaa41d741a8a3bee244ac8e54a72ea05bf2879663c098c82fc5757853441575  libusb-1.0.27.tar.bz2" | sha256sum -c - \
+ && tar xjf libusb-1.0.27.tar.bz2 && cd libusb-1.0.27 \
+ && ./configure --disable-udev --disable-shared --enable-static --prefix=/usr && make -j4 install

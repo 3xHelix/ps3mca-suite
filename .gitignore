@@ -1,0 +1,22 @@
+# card dumps and scratch: private, large
+/backups/
+/.tmp/
+*.ps2
+*.mc2
+*.mcr
+*.mcd
+*.vmc
+*.psu
+*.mcs
+# keys
+*.ini
+# builds
+/build/
+/ps2mc-fuse
+/ps2mc-tool
+/gui/tests/fake_ps1_tool
+/gui/tests/fake_ps2_tool
+__pycache__/
+*.pyc
+*.o
+start.sh

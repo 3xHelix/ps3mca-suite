@@ -1,0 +1,2 @@
+# Sony PlayStation 3 Memory Card Adaptor: usable by whoever is logged in at this computer.
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="02ea", MODE="0660", TAG+="uaccess"

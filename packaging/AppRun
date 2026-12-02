@@ -1,0 +1,34 @@
+#!/bin/sh
+# PS2MC Studio: no arguments or files: the window. "tool ..." and "mount ...": the command line.
+H=$(dirname "$(readlink -f "$0")"); V=$(cat "$H/VERSION")
+# The two programs are run from a copy. This image is unmounted when the window closes, and a mounted
+# card or a write that is just being finished must not lose the program under it.
+C=${XDG_CACHE_HOME:-$HOME/.cache}/ps2mc-studio/bin-$V
+for p in ps2mc-tool ps2mc-fuse; do
+  if [ "$(cksum < "$H/usr/bin/$p")" != "$(cksum 2>/dev/null < "$C/$p")" ]; then     # coreutils only
+    mkdir -p "$C" && cp "$H/usr/bin/$p" "$C/.$p.$$" && chmod 755 "$C/.$p.$$" && mv -f "$C/.$p.$$" "$C/$p" || exit 1
+  fi
+done
+case "${1:-}" in
+  tool)  shift; exec "$C/ps2mc-tool" "$@" ;;
+  mount) shift; exec "$C/ps2mc-fuse" "$@" ;;
+  udev-rule) cat "$H/70-ps2mc.rules"; exit 0 ;;
+  license) cat "$H/LICENSE" "$H/THIRD_PARTY.md"; exit 0 ;;
+  version|--version) echo "PS2MC Studio $V"; exit 0 ;;
+  help|--help|-h) N=$(basename "${APPIMAGE:-ps2mc-studio}"); cat <<T
+PS2MC Studio $V
+  $N [IMAGE...]            the window
+  $N --demo                the window with made-up cards; touches nothing
+  $N tool COMMAND ...      command line; "$N tool" lists the commands
+  $N mount [-o ro] hw DIR  mount the card in the adaptor (needs fusermount3)
+  $N udev-rule             print the rule that gives your user access to the adaptor
+  $N license | version
+MagicGate keys are not included. They are read from ~/.config/ps2mc-fuse/ps3mca.ini or ~/ps3mca.ini.
+T
+     exit 0 ;;
+  gui) shift ;;
+esac
+export PS2MC_TOOL="${PS2MC_TOOL:-$C/ps2mc-tool}" PS2MC_FUSE="${PS2MC_FUSE:-$C/ps2mc-fuse}"
+# Nothing else is exported: what the window starts (a file manager, fusermount) must not see this Python.
+# -I: ignore PYTHON* variables and the user's site-packages; Qt finds the X libraries beside its own.
+exec "$H/usr/python/bin/python3" -I -B -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from ps2mc.app import main; sys.exit(main())' "$H/app" "$@"

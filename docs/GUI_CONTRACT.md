@@ -1,0 +1,99 @@
+# GUI architecture contract
+
+App name: "ps2mc Studio". Python 3 + PySide6 (QtWidgets), numpy, Pillow; nothing
+else. Run: `gui/ps2mc-studio`. No Sony logos, artwork or sounds.
+
+## Safety rules (everyone, no exceptions)
+- The user's PHYSICAL CARD is irreplaceable and may be mounted at ~/ps2card.
+  During development NEVER: run any binary with source `hw`, open USB 054c:02ea,
+  mount/unmount ~/ps2card, signal a ps2mc-fuse you did not start, or read
+  ~/ps3mca.ini. Test only on images in a mktemp dir. `backups/*.ps2` are
+  read-only originals: copy them first, chmod the copy. Never write to backups/.
+- Build into your own temp dir (copy the tree or override BUILD_DIR/TARGET).
+- No git, sudo, dnf or pip. `rm`, `mv`, `cp` are aliased interactive: use `command rm`.
+- Never log keys. Filenames/titles from cards are untrusted: no shell strings,
+  no path joins without validation, render as plain text (never rich text/HTML).
+- All parsers of card content must survive arbitrary bytes.
+
+## Ownership
+- Agent A: src/tool.c, src/*.c edits needed for it, Makefile, test/tool_test.py
+- Agent B: gui/ps2mc/formats/*.py (psu, icon_sys, icon_model, titles), gui/ps2mc/render3d.py,
+  gui/tests/test_formats.py
+- Agent C: everything else in gui/
+
+## ps2mc-tool (Agent A)
+`ps2mc-tool CMD [opts] SRC ...`; SRC/DST is `hw` or an image path. stdout is JSON
+lines, flushed; human text on stderr. Last line is exactly one of
+  {"ev":"result", ...}            exit 0
+  {"ev":"error","code":C,"msg":M} exit 1
+C: usage no_card removed busy auth ecc io space exists notfound readonly mismatch
+   badfs unsupported cancelled confirm
+Progress: {"ev":"progress","phase":P,"done":N,"total":T,"cancellable":bool}, max ~10/s.
+SIGTERM/SIGINT cancels when cancellable (partial output files removed, card
+untouched); while flash is being written it is deferred until a consistent point.
+
+  version
+  info SRC            result: kind(hw|image) path format("ps2"|"raw") total_bytes
+                      pages page_size pages_per_cluster cluster_size pages_per_block
+                      clusters alloc_offset alloc_end max_alloc rootdir ifc[] bad_blocks[]
+                      backup_blocks[2] version flags ecc(bool) card_type free_kb used_kb
+                      total_kb card_id(null for images) auth("magicgate"|"none")
+                      journal("clean"|"pending") formatted(bool) fmcb(bool) keyfile(path only)
+  ls SRC              result: entries[] flat: path dir size mode created modified (unix s) protected
+  cat SRC PATH OUT    extract one file (OUT must not exist)
+  export SRC DIR OUT.psu
+  import DST IN.psu [--as NAME] [--overwrite]
+  copy SRC DIR DST [--as NAME] [--overwrite]   image<->image or hw<->image, one save folder
+  rm DST DIR
+  backup SRC OUT [--format ps2|raw]            then re-read and compare (--no-verify to skip)
+  restore IMG DST [--pre-backup FILE]          DST hw or image
+  verify A B          compare logical data; result: equal(bool) blocks_differ[] sha256_a sha256_b
+  check SRC           full consistency + ECC scan; result: errors[] ecc_corrected ecc_bad lost_clusters
+  convert IN OUT --format ps2|raw
+  create OUT --size MB --format ps2|raw        8 16 32 64 128; OUT must not exist
+  format DST          native quick format: keep superblock/geometry, rewrite FAT and root
+  watch               hw only, long-running: sends only AA40 and reads interrupt 0x83;
+                      {"ev":"card","present":bool,"type":0|1|2} at start and on change,
+                      {"ev":"adaptor","present":bool}; exits cleanly on SIGTERM
+
+Options: --keys PATH. Every command that writes to `hw` REQUIRES --confirm-id ID equal
+to the live card_id, checked after opening and before any write, else code confirm.
+card_id: 16 hex chars of a one-way hash of CardIV+CardMaterial (never print those).
+`restore`/`format` to hw additionally REQUIRE --pre-backup FILE (must not exist): back up
+and verify first; abort if that fails. `restore` refuses (mismatch) on different geometry,
+or if either side lists bad blocks; skips backup blocks; writes only differing blocks,
+journalled, data first and superblock/FAT/directory area last; then verifies. Image writes
+(import/copy/rm) go to the core and leave the image fsck-clean. Save folders replaced with
+--overwrite must never be lost if the operation fails: write under a temporary name, then
+swap. PSU: standard 512-byte dirents, data padded to 1024; keep modes/timestamps.
+file_backend takes flock (EX writable, SH read-only, non-blocking -> busy).
+
+## formats + render (Agent B)
+  formats.psu: parse(bytes)->Save(name, files:[(name,bytes,mode,created,modified)]); build(Save)->bytes
+  formats.icon_sys: parse(bytes)->IconSys(title_line1,title_line2,icon_normal,icon_copy,icon_delete,
+      bg_opacity,bg_colors[4],light_dirs[3],light_colors[3],ambient) or None
+  formats.icon_model: parse(bytes)->IconModel(shapes: ndarray[S,V,3], normals[V,3], uvs[V,2],
+      colors[V,4], texture: ndarray[128,128,4]|None, frames, anim_speed) ; raises IconError only
+  formats.titles: product_code(folder)->"SLUS-21376"|None, region(code)->"NTSC-U"|"PAL"|"NTSC-J"|...,
+      kind(folder, has_icon)->"save"|"system"|"app"|"folder"
+  render3d.IconRenderer(size): render(model, iconsys, t_seconds, yaw)->QImage, CPU only (numpy
+      vectorised z-buffer raster) so it works headless; >=30 fps at 256px for a typical icon
+      (measure on the real ones). Thumbnails cached by caller.
+
+## UI (Agent C): see the spec in docs/GUI_SPEC.md
+The UI reaches cards only through:
+  ToolBackend - QProcess on ps2mc-tool (never a shell), one hw process at a time, queue;
+                `watch` is stopped and waited for before any other hw command or mount, and
+                restarted after.
+  MountBackend - the mounted folder, for saves while mounted. Mount/unmount reuse the logic in
+                desktop/ps2card (fusermount3 -u only, never -z; wait for the daemon).
+  DemoBackend - `--demo` fixtures for screenshots and tests (no hardware).
+At startup never mount, write, or claim hw if a mount of it already exists: adopt it.
+
+## Additions, 2026-12-01
+- info: fault ("", "unformatted", "superblock", "filesystem"); system "ps1" on PS1 cards and sony_id. format --rebuild.
+- PS1 (docs/PS1_SUPPORT.md): card_id is a contents fingerprint, returned by every write as the new card_id; all hardware
+  writes need --confirm-id and --pre-backup. `undelete DST NAME`; ls: deleted[]. Saves appear as NAME/save.mcs, NAME/icon.ps1.
+  create --size ps1. PS1 and PS2 cards are never combined (unsupported).
+- info on PS2 cards: maker ("sony" | "third-party" | "mmce" | "unknown" | ""), login, mmce (hex), readonly. Writing to a
+  readonly card gives code `readonly`.

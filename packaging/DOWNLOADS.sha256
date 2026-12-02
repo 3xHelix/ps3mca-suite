@@ -1,0 +1,6 @@
+a36bc60c38fe146e908e2e71fc21266c8558b24a9407226b1d887212839437ef  python.tgz
+3b787adbf04b0db1967798dba8da1af07e387908ed1553a0d6e74c084d1ceafe  wheels/numpy-2.2.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+9aa9aeddeed452b2f616ff5507459e7bab436916ccb10961c4a382cd3e03f47f  wheels/pillow-11.1.0-cp312-cp312-manylinux_2_28_x86_64.whl
+a8b00956925fbdeffc7052cf933506391289f35ac4f3f71a0a167ec195cd47b4  wheels/pyside6_addons-6.11.2-cp310-abi3-manylinux_2_34_x86_64.whl
+aaf9f25f0f324874085fa5b26a610318db8a8e243cf85bb3e5400595191c7778  wheels/pyside6_essentials-6.11.2-cp310-abi3-manylinux_2_34_x86_64.whl
+7a7a0a72a9ed26c9bf77d42246b1c736486befb8f31aa2fb29957ea4cdd1c1c2  wheels/shiboken6-6.11.2-cp310-abi3-manylinux_2_34_x86_64.whl

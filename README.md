@@ -1,0 +1,202 @@
+# ps3mca-suite
+
+Manage PlayStation 2 and PlayStation 1 memory cards on Linux, through Sony's **PS3 Memory Card Adaptor**
+(the USB reader sold for the PS3, model CECHZM1).
+
+![ps2mc Studio](docs/img/studio.png)
+
+It includes three programs:
+
+| Program | What it is |
+|---|---|
+| **ps2mc Studio** | A desktop app: browse saves with their 3D icons, back up, restore, copy and format cards |
+| **ps2mc-tool** | The command line helper that does all the reading and writing (Studio uses it too) |
+| **ps2mc-fuse** | Mounts a card, or a card image, as an ordinary folder |
+
+> **Status: beta.** It is well tested against images and simulated hardware, but has only been used on a handful of real
+> cards. Back up a card before you change it. Studio does this for you before every risky step.
+
+## What it can do
+
+- **Back up and restore** whole cards, check them, and compare a card with a backup
+- **Copy, move, import and export saves** (`.psu` for PS2, `.mcs` for PS1), including between two cards side by side
+- **Format** cards, and recover badly damaged ones as a last resort
+- **Install FreeMcBoot** from the PC. The card signs its own boot files, as the official installer does
+- **PS1 cards**: everything above except FreeMcBoot, plus recovering deleted saves
+- **Card images**: PCSX2 `.ps2`, OPL `.vmc`, MemCard PRO2 `.mc2`, and PS1 `.mcr` / `.mcd` (`.gme`, `.mem`, `.vgs`, `.psx` can be read)
+- **MemCard PRO2**: manage its virtual cards over the network, and work on the card files of its SD card
+- **Speed test** to see how fast the adaptor reads and writes
+
+## Supported cards
+
+| Card | Works |
+|---|---|
+| Official Sony PS2 cards (8 MB) | Everything |
+| Official Sony PS1 cards | Everything except FreeMcBoot |
+| 8BitMods MemCard PRO2 in the adaptor | Read, back up, careful writing (a full backup before each change) |
+| Third-party PS2 cards (a 128 MB one was tried) | Read only |
+| Card images | Everything |
+
+## Getting started
+
+### 1. Get it
+
+**AppImage (easiest):** download `PS2MC-Studio-<version>-x86_64.AppImage` from the Releases page, then:
+
+```sh
+chmod +x PS2MC-Studio-*.AppImage
+./PS2MC-Studio-*.AppImage
+```
+
+It contains everything it needs and runs on Linux from about 2022 onward: Ubuntu 22.04+, Debian 12+, Fedora, Arch.
+
+**From source:**
+
+Fedora:
+
+```sh
+sudo dnf install gcc make pkgconf fuse3-devel libusb1-devel python3-pyside6 python3-numpy python3-pillow
+make
+gui/ps2mc-studio
+```
+
+Debian / Ubuntu (Python packages from PyPI, in a virtual environment):
+
+```sh
+sudo apt install build-essential pkg-config libfuse3-dev libusb-1.0-0-dev fuse3 python3-venv
+make
+python3 -m venv ~/.venvs/ps2mc && ~/.venvs/ps2mc/bin/pip install PySide6 numpy pillow
+~/.venvs/ps2mc/bin/python gui/ps2mc-studio
+```
+
+Studio needs PySide6 6.8 or newer and finds the programs built by `make` in the project folder.
+
+### 2. Allow access to the adaptor
+
+So that it works without `sudo`, install the device rule once:
+
+```sh
+sudo make install        # programs to /usr/local/bin, plus the device rule
+```
+
+Or install the rule alone: `sudo cp udev/99-ps3mca.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules`.
+Then unplug the adaptor and plug it in again.
+
+### 3. Add MagicGate keys (for official cards)
+
+Official Sony PS2 cards answer nothing until the reader logs in with MagicGate keys. **No keys are included.** Put
+yours in `~/.config/ps2mc-fuse/ps3mca.ini` (or `~/ps3mca.ini`) and keep the file private (`chmod 600`):
+
+```ini
+[ps3mca]
+mgkey = MySection
+
+[MySection]
+MC_CARDKEY_MATERIAL_1 = <16 hex digits>
+MC_CARDKEY_HASHKEY_1  = <32>
+MC_CARDKEY_MATERIAL_2 = <16>
+MC_CARDKEY_HASHKEY_2  = <32>
+MC_CHALLENGE_MATERIAL = <16>
+MG_KBIT_MATERIAL      = <16>
+MG_KC_MATERIAL        = <16>
+MG_KBIT_MASTER_KEY    = <32>
+MG_KC_MASTER_KEY      = <32>
+```
+
+PS1 cards and images need no keys.
+
+### 4. Try it without a card
+
+```sh
+gui/ps2mc-studio --demo
+```
+
+Demo mode shows made-up cards and touches no hardware and no files.
+
+## Using Studio
+
+Plug in the adaptor, insert a card, and Studio reads it. From there:
+
+| To… | Use |
+|---|---|
+| Back up or restore a whole card | **Backup** / **Restore** in the toolbar |
+| Copy saves between two cards | **Transfer** (top right), then drag saves across |
+| Import or export a save | The **Saves** menu, or drop `.psu` / `.mcs` files on the window |
+| Check a card for problems | **Tools → Check Card** |
+| Install FreeMcBoot | **Tools → FreeMcBoot…** |
+| Work on a MemCard PRO2's SD card | **File → Open MemCard PRO2 SD Card…** |
+| See how fast reading and writing is | **Tools → Speed Test…** |
+
+Studio asks before anything is written, names the exact card, and for risky steps (restore, format, FreeMcBoot) makes a
+verified backup first. Backups go to `~/Documents/PS2 Backups` unless you change it in Settings.
+
+**Faster, with less checking** (Settings → Cards):
+- *Read back everything written to a card*: on by default. Turning it off roughly halves write times, but a write the
+  card did not take is only noticed later.
+- Backups are verified by re-reading the saved file, which is quick. *Verify by reading the card a second time* is
+  slower and more thorough, which helps most with PS1 cards.
+
+## Command line
+
+```sh
+ps2mc-tool info hw                       # what card is in the adaptor
+ps2mc-tool ls hw                         # list its saves
+ps2mc-tool backup hw my-card.ps2         # whole card to a file, verified
+ps2mc-tool export hw BASLUS-20001 save.psu
+ps2mc-tool import my-card.ps2 save.psu   # into an image
+ps2mc-tool speed hw                      # how fast the adaptor reads
+```
+
+`hw` means the card in the adaptor; anything else is an image file. Commands that write to a card need
+`--confirm-id ID` (from `info`), and restore and format also need `--pre-backup FILE`. Run `ps2mc-tool` with no
+arguments for the full list. Output is JSON, one line per event.
+
+**Mount a card as a folder:**
+
+```sh
+ps2mc-fuse -o ro hw ~/ps2card            # read-only
+ps2mc-fuse hw ~/ps2card                  # read-write
+ps2mc-fuse card.ps2 ~/ps2card            # an image
+fusermount3 -u ~/ps2card                 # always unmount before unplugging
+```
+
+## How your data is protected
+
+- Every write to a card uses the console's own power-loss journal, so an interrupted write can be finished later.
+- A block is only overwritten if the card still holds what was last read from it, so a swapped card is never written to
+  by mistake.
+- Hardware writes need the ID of the card you confirmed. If a different card is inserted, nothing is written.
+- Pulling the card out while it is mounted stops all access until you unmount. Data not yet written is lost, so
+  **never pull a mounted card**.
+
+## Limitations
+
+- FreeMcBoot is signed for one physical card. A copy on another card will not boot. Install it on each card instead.
+- Third-party PS2 cards are read-only: they erase in larger blocks than the format expects.
+- Names on PS2 cards: at most 31 plain ASCII characters, without `?` or `*`.
+- Not available on Windows yet.
+
+## More documentation
+
+- [docs/CARD_KINDS.md](docs/CARD_KINDS.md): how the different kinds of cards behave, including measured speeds
+- [docs/PS1_SUPPORT.md](docs/PS1_SUPPORT.md): PS1 cards in detail
+- [docs/GUI_CONTRACT.md](docs/GUI_CONTRACT.md): how Studio talks to `ps2mc-tool`
+- [packaging/README.md](packaging/README.md): building the AppImage and release files
+- [DEVLOG.md](DEVLOG.md): development notes
+
+**Tests** run against images and a simulated adaptor, never your hardware:
+
+```sh
+test/smoke_test.sh
+python3 test/tool_test.py
+cd gui && QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests
+```
+
+## Credits and license
+
+The USB protocol, cipher and MagicGate code come from **ps3mca-tool** (GPLv3), so this project is under the **GNU
+GPL version 3**: see [LICENSE](LICENSE) and [packaging/THIRD_PARTY.md](packaging/THIRD_PARTY.md). Format references:
+ps2mcfs and Ross Ridge's mymc documentation. INI parser by Jon Mayo (public domain).
+
+Not affiliated with Sony, 8BitMods or the FreeMcBoot authors. PlayStation is a trademark of Sony Interactive
+Entertainment.

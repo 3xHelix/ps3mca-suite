@@ -1,0 +1,7 @@
+# Sony PS3 Memory Card Adaptor (CECHZM1 / SCEH-0001): usable without root by whoever is logged in
+# at this computer (systemd "uaccess"; works on Fedora, Debian, Ubuntu and Arch alike).
+#
+# Install:  sudo cp 99-ps3mca.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules
+# then unplug the adaptor and plug it in again.
+
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="02ea", MODE="0660", TAG+="uaccess"

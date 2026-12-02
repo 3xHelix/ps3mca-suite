@@ -1,0 +1,131 @@
+# DEVLOG - engineering state (2026-12-01)
+
+Supersedes the June log, which wrongly listed missing keys as the blocker;
+authentication already worked. The real faults were in the filesystem layer.
+
+## Rewritten
+- `ps2fs_core.c`: the old one had FREE/END swapped, no indirect FAT level, no
+  `alloc_offset`, and its test image shared those bugs. Now a RAM cache with
+  per-cluster ordered flush.
+- `ecc.c`: real Hamming code; matches every page of a real card.
+- `ps3mca_backend.c`: erase (0x21/0x82/0x12), journalled + verified block
+  writes, session recovery tied to CardIV+CardMaterial. Never log those
+  derived keys.
+- `ps2fs_ops.c`, `main.c`: FUSE must stay single-threaded (`-s`); fork happens
+  before libusb is opened; daemon drops stdio and logs to syslog.
+
+## Facts about the hardware (official 8 MB card)
+- 16384 pages, flags 0x2b, alloc_offset 49, alloc_end 8127, ifc 16, backup
+  blocks 1023/1022. It is a FreeMcBoot card.
+- alloc_end is relative to alloc_offset; the console allocates only
+  `N/1000*1000+1` clusters. Directory times are JST.
+- 0xF3 (auth reset) drops the session: useful for fault injection.
+
+## Verified
+- Images 8-128 MB through FUSE, with independent `fsck.py`.
+- ASan/UBSan model stress (thousands of ops); 240 simulated power cuts, no
+  structural errors (cross-directory moves and replaces excluded: known window).
+- Hardware: read of all 44 files, write, append, rename, move, replace,
+  truncate, mtime, ENOSPC, delete, staged journal replay; 8 read and 12 write
+  session drops recovered; different card ID refused. Card restored after.
+
+## Removal detection (adaptor 054c:02ea)
+- Command `AA 40` answers `55 tt`: 00 none, 02 PS2 (01 PS1 per other drivers).
+- Interrupt IN 0x83 sends one byte per change: 02 removed, 03 inserted. Found
+  by experiment on one adaptor. Silent at startup; stale events were seen once,
+  so the queue is drained at open and `AA 40` gives the initial state.
+- A watcher thread latches `removed` on any event; `block_erase` is the gate
+  for all writes and also asks `AA 40`. The first version gated too late and
+  touched the journal of a removed card: keep the check before any command.
+- After the latch every operation returns ENODEV, cached data included. Only
+  getattr("/") succeeds, so the folder does not seem to vanish.
+- Verified: no false alarms (writes, forced drops, 2000 status checks, full
+  dumps); no card command sent after a simulated latch; two live pulls detected
+  (one known to be a read-only mount): access blocked and the pop-up seen.
+- Verified live 2026-12-01: after a pull and reinsertion the same process kept
+  refusing access, with the folder visible; on unmount the adaptor reported the
+  card present (02) with a queued 03 event.
+
+## ps2mc-tool / Studio, hardware run 2026-12-01
+- Old-driver and tool backups byte-identical; 23 refusals (no, wrong, altered ID,
+  missing or impossible pre-backup) left the card byte-identical.
+- Import, export, overwrite, copy both ways, rm, then restore (8 blocks): all 44
+  files identical; only journal scratch block 1023 differs.
+- `watch` exits with its parent, so it cannot hold the adaptor.
+- Icon animation speed and light direction are unconfirmed against a console.
+
+## Open
+- A real pull during a write has not been tried.
+- One full dump failed on 2026-12-01 straight after a raw restore; stderr was
+  discarded, so the cause is unknown. A dropped session fits (the retry had to
+  log in again) and is now recovered, but the original was not reproduced.
+- No fsck repair, bad-block remap or PSU import. Not yet tried in a console.
+
+## Running the C tests
+    gcc -g -fsanitize=address,undefined -std=gnu11 -D_GNU_SOURCE \
+        test/stress.c src/ps2fs_core.c src/superblock.c -o /tmp/stress
+    /tmp/stress /tmp/s.vmc SEED OPS [CUT] && python3 test/fsck.py /tmp/s.vmc
+    gcc -g -fsanitize=address,undefined -std=gnu11 -D_GNU_SOURCE test/unit.c \
+        src/ps2fs_core.c src/superblock.c src/ecc.c src/file_backend.c -o /tmp/unit
+    /tmp/unit /tmp/u.vmc
+
+## Damaged cards, 2026-12-01
+
+A second card (id B) has a damaged superblock and FAT: pages 0-67 match what the original driver's
+`format` writes (no erase first, wrong ECC). Raw dump: backups/card2-damaged-raw.ps2 (do not restore).
+Nothing was written to it.
+
+- `info` reports `fault` ("", "unformatted", "superblock", "filesystem") instead of failing on ECC errors, so the card
+  can be identified; `check` locates damage without a superblock.
+- `format --rebuild`: block 0 blanked first and written last. Power cut at every flash operation in simulation.
+  Found this way: a superblock torn inside page 0 (no ECC yet) was taken for healthy.
+- Not yet run on hardware.
+
+## PS1 support, 2026-12-01
+Added after measuring the adaptor with an official Sony card; see docs/PS1_SUPPORT.md for every measurement.
+
+## MemCard PRO2, 2026-12-01
+Protocol read from memcard.pro's own page: JSON over a WebSocket relay, {"type":"relay","data":{id,method,path,body}},
+peer check, then /api/*. Verified live with reads only (deviceInfo, version, currentState, settings, query); writes only
+against a fake relay. system/info and wifi/status give 404 on 1.6.0. Settings are written whole, so the client reads,
+changes one value, writes and reads back. The page's names defaultCardSizePS2 and extraDriveStrengthPS1 differ from what
+the card reports (defaultSizePS2, extraDrivePS1); only reported names are sent.
+As a card in the adaptor (measured the same day): retail-key login only, key slots ignored, constant nonce, readable without login,
+6.2 ms per page, no erased pages, so the developer-key login used for Sony cards fails and it has no card ID there.
+
+## Card kinds, 2026-12-01
+Login fallback, MMCE ping, 32-page read support, read-only classes; docs/CARD_KINDS.md, test/card_kinds_test.py,
+gui/tests/test_kinds.py. Found by test: the Find dialog could accept a device that was never clicked.
+
+Scratch files live in .tmp/ (safe to delete when nothing is running).
+
+## FreeMcBoot installed on a real card, 2026-12-01
+Sony card B: 4 signatures compared equal (32/32) to the ones a real installation had left on the same card, then
+the 1.966 package was installed with gui/ps2mc/fmcb.py + `sign` + `import` (9.5 min including backup). 37 files verified by
+export, both checkers and an independent reader. Booted on an SCPH-77001 the same evening: FreeMcBoot starts and all seven folders show.
+
+## MemCard PRO2 SD card view, blank-card warning, no polling, 2026-12-01
+gui/ps2mc/sdcard.py, ui/sd_ui.py, tests/test_sd.py. Found by test: the watcher stayed off after a PRO2 was taken out, because
+that was decided before "no card" was recorded. Not yet used on a real SD card for writing.
+
+## Release packaging, 2026-12-01
+packaging/build.sh: static ps2mc-tool/ps2mc-fuse (Alpine, musl, no network), AppImage with Python 3.12 + Qt 6.11.2, source
+tarball, SHA256SUMS; downloads pinned. Found while doing it: musl cannot replace stderr (driver now pipes fd 2 to syslog
+there); AppRun leaked PYTHONHOME/LD_LIBRARY_PATH into programs the window starts; on Qt 6.8 Settings > Save crashed
+(QListView.update) and a refused redirect ended as a plain 3xx answer. All app suites pass on the bundled runtime; the
+static driver passed a write/remount/fsck round. Not yet run on a desktop session or with the adaptor from the AppImage.
+
+## Speed test, 2026-12-01
+ps2mc-tool speed (timing per sub-command in the backend, ps3mca_put_raw_block, ps2fs_free_block); Tools > Speed Test.
+Result: the link to the card is the limit (docs/CARD_KINDS.md). Not built: bigger pieces than 128 bytes (untested by anyone,
+at most ~8%).
+
+## Blind writes, file-checked backups, 2026-12-01
+--no-readback (Settings > Cards > Checking writes): no read-back per block or PS1 sector and no final pass; the check that the
+card still holds what was last read stays. Results then say "verified": false. Backups are verified by re-reading the file
+from the disk (fsync, page cache dropped) against the hash of what was read; --verify-card (Settings) reads the card twice
+as before. Old hardware tests keep --verify-card: their pull and cancel points are counted in card reads.
+
+## Copying between card files of the SD card, 2026-12-01
+SD view: several cards can be chosen and opened together; two of the same kind open side by side in the Transfer view.
+Operations now name the devices they change (Operation.written): a copy backs up only its destination, a move both.

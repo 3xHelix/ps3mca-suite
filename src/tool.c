@@ -1618,10 +1618,13 @@ static void store_save(mc_backend_t *b, save_t *s, const char *name, int overwri
     mount_rw(b);
     ps2fs_direct = opt.fast;
     G(b)->counting = 1;
-    G(b)->expect = want / CPB + 2ull * s->n + 12;
+    /* The data's blocks, and a few for the table and folders; counted in 16-page blocks. */
+    G(b)->expect = want / CPB + 6ull * (G(b)->d.erase_pages > MC_PAGES_PER_BLOCK ? 2 : 1);
     progress("write", 0, G(b)->expect);
     r = put_save(s, tmp);
     G(b)->counting = 0;
+    if (r == 0)                             /* the estimate is only that: end at 100% */
+        progress("write", G(b)->writes, G(b)->writes);
     ps2fs_direct = 0;
     if (r == 0 && !opt.fast && !(opt.no_readback && G(b)->d.hw))
         r = verify_save(b, s, tmp);

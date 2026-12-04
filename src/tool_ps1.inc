@@ -101,12 +101,19 @@ static int p1_is_image(const char *path)
 
 static int p1_is(const char *path)
 {
-    static int hw_type = -2;        /* asked once per run */
-    if (!is_hw(path))
+    static int hw_type[2] = { -2, -2 };     /* asked once per run and adaptor */
+    static const char *asked[2];
+    int i;
+    if (!use_hw(path))
         return p1_is_image(path);
-    if (hw_type == -2)
-        hw_type = ps1hw_type();
-    return hw_type == 1;
+    for (i = 0; i < 2 && asked[i] && strcmp(asked[i], path) != 0; i++)
+        ;
+    if (i == 2)
+        return ps1hw_type() == 1;
+    asked[i] = path;
+    if (hw_type[i] == -2)
+        hw_type[i] = ps1hw_type();
+    return hw_type[i] == 1;
 }
 
 static p1_t *p1_open(const char *path, int writable)
@@ -123,6 +130,7 @@ static p1_t *p1_open(const char *path, int writable)
         p1_open_list[0] = c;
     cancel_point();
     if (c->hw) {
+        use_hw(path);
         if (!(c->h = ps1hw_open()))
             die_open_hw();
         if (writable != P1_PART)
@@ -334,13 +342,12 @@ static void p1_store(p1_t *c, const char *name, const uint8_t *data, int n, int 
 
 /* ---- commands --------------------------------------------------------- */
 
-static void p1_info(char **a)
+static void p1_info_into(p1_t *c, const char *path)
 {
-    p1_t *c = p1_open(a[0], 0);
     int fmt = ps1_formatted(c->raw), fr = fmt ? ps1_free_blocks(c->raw) : 0;
 
     fprintf(J, ",\"system\":\"ps1\",\"kind\":\"%s\",\"path\":", c->hw ? "hw" : "image");
-    js(J, a[0]);
+    js(J, path);
     fprintf(J, ",\"format\":\"raw\",\"total_bytes\":%u,\"pages\":%u,\"formatted\":%s,\"page_size\":%u,"
             "\"pages_per_cluster\":64,\"cluster_size\":%u,\"pages_per_block\":64,\"clusters\":16,"
             "\"alloc_offset\":1,\"alloc_end\":15,\"max_alloc\":15,\"rootdir\":0,\"ifc\":[],\"bad_blocks\":[",
@@ -363,6 +370,12 @@ static void p1_info(char **a)
     fprintf(J, ",\"sony_id\":%s,\"auth\":\"none\",\"journal\":\"clean\",\"fmcb\":false,\"damaged\":false,"
             "\"fault\":\"%s\",\"keyfile\":null", c->hw && ps1hw_sony(c->h) ? "true" : "false",
             fmt ? "" : "unformatted");
+}
+
+static void p1_info(char **a)
+{
+    p1_t *c = p1_open(a[0], 0);
+    p1_info_into(c, a[0]);
     p1_close(c);
 }
 
@@ -379,10 +392,20 @@ static void p1_entry(const char *dir, const char *file, uint32_t size, int *firs
 
 static void p1_ls(char **a)
 {
-    p1_t *c = p1_open(a[0], P1_PART);
+    p1_t *c = p1_open(a[0], opt.info ? 0 : P1_PART);    /* info reads the whole card */
     ps1_save_t v[PS1_BLOCKS];
     int first = 1, n;
 
+    if (opt.info) {
+        fputs(",\"info\":{\"ev\":\"info\"", J);
+        p1_info_into(c, a[0]);
+        fputc('}', J);
+        if (!ps1_formatted(c->raw)) {           /* a plain `ls` says why */
+            fputs(",\"entries\":null,\"damaged\":null", J);
+            p1_close(c);
+            return;
+        }
+    }
     p1_need_fs(c);
     n = ps1_list(c->raw, v, 0);
     fputs(",\"system\":\"ps1\",\"entries\":[", J);
@@ -522,8 +545,8 @@ static void p1_copy(char **a)
     int replaced;
     size_t n;
 
-    if (is_hw(a[0]) && is_hw(a[2]))
-        die("unsupported", "there is only one adaptor; copy through an image");
+    if (is_hw(a[0]) && is_hw(a[2]) && !other_adaptor(a[0], a[2]))
+        die("unsupported", "the same adaptor cannot be both; copy through an image, or name two adaptors as hw@PORT");
     p1_write_options(a[2]);
     p1_new_name(name);
     p1_t *c = p1_open(a[0], P1_PART);

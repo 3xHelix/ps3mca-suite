@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from PySide6.QtCore import QObject, Signal
 
 from . import ident
+from .guard import is_hw_name
 from .util import clean, name_ok
 
 
@@ -45,6 +46,8 @@ class CardInfo:
     @property
     def maker_text(self):
         """What the card answers like. Evidence, never proof of who made it."""
+        if self.maker == "mmce" and self.mmce == "bridge":
+            return "MemCard Pro2 acting as the adaptor"
         if self.maker == "mmce":
             return {"8b27": "MemCard Pro2"}.get(self.mmce[:4]) or {
                 "01": "Reports itself as SD2PSX", "02": "MemCard Pro2",
@@ -55,7 +58,8 @@ class CardInfo:
 
     @property
     def pro2(self):
-        return self.maker == "mmce" and (self.mmce[:4] == "8b27" or self.mmce[2:4] == "02")
+        # "bridge": plugged in as the adaptor itself, which only the PRO2 has been seen to do
+        return self.maker == "mmce" and (self.mmce == "bridge" or self.mmce[:4] == "8b27" or self.mmce[2:4] == "02")
 
     @property
     def mount_ro_only(self):
@@ -75,6 +79,9 @@ class CardInfo:
         if self.maker == "third-party" and self.card_id:
             return ("This card's filesystem is laid out in blocks of a different size than the card erases, "
                     "so it can only be read.")
+        if self.maker == "mmce" and self.mmce == "bridge":
+            return ("This emulator is plugged in as the adaptor itself. Writing that way has not been tested, "
+                    "so it can only be read. To write to it, put it in a Sony adaptor.")
         if self.maker == "mmce":
             return "This emulator has an unusual size or no login, so it can only be read."
         return "Cards that cannot be identified can only be read."
@@ -178,6 +185,11 @@ class Guard:
     file_sig: tuple = None
     mount: tuple = None
     saves: dict = field(default_factory=dict)
+    arg: str = ""                   # what the tool is given, if not the key ("hw@1-2")
+
+    @property
+    def target(self):
+        return self.arg or self.key
 
 
 def file_sig(path):
@@ -195,8 +207,11 @@ class Device(QObject):
 
     def __init__(self, key, parent=None):
         super().__init__(parent)
-        self.key = key                      # "hw" or an absolute image path
-        self.presence = "unknown" if key == "hw" else "present"
+        self.key = key                      # "hw", "hw@PORT" (another adaptor) or an absolute image path
+        self.port = key[3:] if key.startswith("hw@") else None     # USB port of an adaptor, once known
+        self.where = ""                     # "Sony adaptor", "USB 1-2": while more than one adaptor is plugged in
+        self.adaptor = ""                   # what the adaptor is: "sony", "emulator" (a MemCard PRO2), "unknown"
+        self.presence = "unknown" if is_hw_name(key) else "present"
         self.content = "idle"               # idle loading ready error
         self.error = None                   # Outcome of the last failed load
         self.info = None
@@ -212,20 +227,35 @@ class Device(QObject):
         self.busy = None                    # running Operation
         self.warning = ""                   # e.g. an interrupted write
         self.load_token = 0
+        self.answered_af = False            # the watch saw a MemCard PRO2 with no card ready
 
     @property
     def is_pro2(self):
         """A MemCard Pro2 in the adaptor, or one of its card files from its SD card: drawn as the device."""
-        return bool(self.sd) or bool(self.is_hw and self.info and self.info.pro2)
+        return bool(self.sd) or bool(self.is_hw and (self.info and self.info.pro2 or self.pro2_waiting))
+
+    @property
+    def pro2_waiting(self):
+        """The adaptor answered 55 AF, as only a MemCard PRO2 in adaptor mode does when no card is ready on it."""
+        return self.is_hw and self.presence == "not_ready" and self.answered_af
 
     @property
     def is_hw(self):
-        return self.key == "hw"
+        return is_hw_name(self.key)
+
+    @property
+    def arg(self):
+        """What the tool is given: an adaptor by its port once that is known."""
+        return f"hw@{self.port}" if self.is_hw and self.port else self.key
 
     @property
     def name(self):
+        if self.is_hw and self.adaptor == "emulator":
+            return f"MemCard PRO2 · {self.where}" if self.where else "MemCard PRO2"
+        if self.is_hw and self.where == "Sony adaptor":
+            return "Sony adaptor"           # short enough for the sidebar
         if self.is_hw:
-            return "Memory Card"
+            return f"Memory Card · {self.where}" if self.where else "Memory Card"
         if self.sd:
             return f"{self.sd.name} · channel {self.sd.channel}"
         return clean(os.path.basename(self.key), 120)
@@ -275,7 +305,7 @@ class Device(QObject):
             return ("ro", "Mounted RO") if self.mount.ro else ("rw", "Mounted RW")
         if self.is_hw and self.presence != "present":
             return {"no_adaptor": ("off", "No adaptor"),
-                    "foreign": ("busy", "In use"), "resting": ("busy", "Leave it alone"),
+                    "foreign": ("busy", "In use"), "not_ready": ("off", "Not ready"), "resting": ("busy", "Leave it alone"),
                     "unknown": ("off", "Not read")}.get(self.presence, ("off", "No card"))
         if self.content == "loading":
             return "busy", "Reading"
@@ -299,7 +329,7 @@ class Device(QObject):
         self.warning = ""
 
     def guard(self, names=()):
-        g = Guard(self.key, self.label, self.generation)
+        g = Guard(self.key, self.label, self.generation, arg=self.arg)
         g.mount = self.mount.identity if self.mount else None
         if self.is_hw and not self.mount:
             g.card_id = self.card_id

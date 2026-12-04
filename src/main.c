@@ -26,7 +26,8 @@ static void usage(const char *p)
         "       %s -i [-o opts] <source>            show card geometry\n"
         "       %s -d <backup.ps2> <source>         back up the whole card\n"
         "\n"
-        "  <source>        'hw' (PS3 Memory Card Adaptor) or an image file\n"
+        "  <source>        'hw' (PS3 Memory Card Adaptor), 'hw@PORT' (the one on that\n"
+        "                  USB port, see ps3mca-cli adaptors) or an image file\n"
         "  -f              stay in the foreground\n"
         "  -o ro           read-only\n"
         "  -o ecc / noecc  force image page format (default: auto-detect)\n"
@@ -159,7 +160,16 @@ int main(int argc, char *argv[])
         return 1;
     }
     const char *src = argv[optind], *mnt = argv[optind + 1];
-    int hw = !strcmp(src, "hw");
+    /* "hw": the first adaptor in USB port order; "hw@PORT": the one on that port. */
+    int hw = !strcmp(src, "hw") || !strncmp(src, "hw@", 3);
+    if (hw && src[2] == '@') {
+        const char *port = src + 3;
+        if (!*port || strlen(port) >= PS3MCA_PORT_LEN || strspn(port, "0123456789-.") != strlen(port)) {
+            fprintf(stderr, "%s: an adaptor is hw or hw@PORT, with PORT as `ps3mca-cli adaptors` lists it\n", src);
+            return 1;
+        }
+        ps3mca_port = port;
+    }
     if (format && (hw || ro || !mount)) {
         fprintf(stderr, "-o format is only allowed on writable image files\n");
         return 1;

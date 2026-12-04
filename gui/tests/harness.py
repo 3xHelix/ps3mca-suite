@@ -34,6 +34,7 @@ T.apply(app)
 TOOL = os.path.join(HERE, "fake_tool.py")
 ID_A, ID_B = "a1b2c3d4e5f60718", "0f1e2d3c4b5a6978"
 hw.HwArbiter.RESTART_MS = 40
+hw.HwArbiter.SETTLE_MS = 0
 
 
 class FakeProbe:

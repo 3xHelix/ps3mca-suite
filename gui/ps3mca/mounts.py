@@ -29,7 +29,7 @@ class MountInfo:
     mount_id: int = 0
     dev: tuple = (0, 0)
     pid: int = 0
-    source: str = ""        # "hw", an absolute image path, or "" if unknown
+    source: str = ""        # "hw" or "hw@PORT", an absolute image path, or "" if unknown
     options: str = ""
 
     @property
@@ -44,11 +44,11 @@ class Scan:
     tools: list = field(default_factory=list)     # pids of ps3mca-cli processes using hw
 
     def hw_mount(self):
-        return next((m for m in self.mounts if m.source == "hw"), None)
+        return next((m for m in self.mounts if guard.is_hw_name(m.source)), None)
 
     def hw_users(self, own=()):
         """Processes other than ours that hold (or may hold) the adaptor."""
-        return [p for p, s, _ in self.daemons if s == "hw"] + [p for p in self.tools if p not in own]
+        return [p for p, s, _ in self.daemons if guard.is_hw_name(s)] + [p for p in self.tools if p not in own]
 
 
 def resolve(path):
@@ -101,7 +101,7 @@ def parse_driver_args(argv, cwd):
         i += 1
     src = pos[0] if pos else ""
     mnt = pos[1] if len(pos) > 1 else ""
-    if src and src != "hw":
+    if src and not guard.is_hw_name(src):
         src = resolve(os.path.join(cwd, src))
     return src, resolve(os.path.join(cwd, mnt)) if mnt else ""
 
@@ -132,7 +132,7 @@ class MountProbe:
                 if not argv:
                     continue
                 if comm in ("ps3mca-cli", "ps2mc-tool"):
-                    if "hw" in argv[1:] or "watch" in argv[1:2]:
+                    if guard.has_hw(argv[1:]) or "watch" in argv[1:2]:
                         s.tools.append(int(pid))
                     continue
                 src, mnt = parse_driver_args(argv, os.readlink(f"/proc/{pid}/cwd"))
@@ -202,7 +202,7 @@ def check_mountpoint(path, scan):
 class MountTask(Task):
     def __init__(self, driver, probe, source, mountpoint, rw=False, ecc="auto", keys=""):
         super().__init__("Mounting read-write" if rw else "Mounting read-only",
-                         uses_hw=source == "hw", writes=rw)
+                         uses_hw=guard.is_hw_name(source), writes=rw)
         self.kind = "mount"
         self.driver, self.probe, self.source = driver, probe, source
         self.mountpoint, self.rw = mountpoint, rw
@@ -226,11 +226,11 @@ class MountTask(Task):
         except TaskError as e:
             return self._finish(failure(e.code, str(e)))
         opts = [] if self.rw else ["ro"]
-        if self.source == "hw" and self.keys:
+        if guard.is_hw_name(self.source) and self.keys:
             if "," in self.keys:
                 return self._finish(failure("refused", "The key file path must not contain a comma."))
             opts.append("mgkeys=" + self.keys)
-        if self.source != "hw" and self.ecc != "auto":
+        if not guard.is_hw_name(self.source) and self.ecc != "auto":
             opts.append(self.ecc)
         args = (["-o", ",".join(opts)] if opts else []) + [self.source, self.mountpoint]
         p = self._proc = QProcess(self)

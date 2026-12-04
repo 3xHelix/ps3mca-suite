@@ -70,8 +70,12 @@ class SlotTile(QWidget):
             return "Insert a memory card"
         if d.presence == "foreign":
             return "Used by another program"
+        if d.presence == "not_ready":
+            return "No card ready"
         if d.ps1:
             return "PS1 memory card · 128 KB"
+        if d.info and d.info.mmce == "bridge":
+            return f"Acting as the adaptor · {d.info.size_text}"      # its name says what it is
         if d.info and d.info.maker in ("mmce", "third-party"):
             return f"{d.info.maker_text} · {d.info.size_text}"
         if d.card_id:
@@ -112,13 +116,13 @@ class SlotTile(QWidget):
         p.setBrush(rg)
         p.drawEllipse(slot.center(), 46, 42)
         mb = str(d.info.nominal_mb) if d.info and d.info.nominal_mb else None
-        if d.is_hw and not d.usable:
+        if d.is_pro2:
+            self._screen = paint_pro2(p, QRectF(slot.x() + 6, slot.y(), 40, 57), tint, hover=self._hot, label=False)
+        elif d.is_hw and not d.usable:
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(T.c(T.text3, 130), 1.2, Qt.PenStyle.DashLine))
             from .widgets import card_path
             p.drawPath(card_path(QRectF(slot.x() + 5, slot.y() + 1, 42, 56)))
-        elif d.is_pro2:
-            self._screen = paint_pro2(p, QRectF(slot.x() + 6, slot.y(), 40, 57), tint, hover=self._hot, label=False)
         else:
             paint_card(p, QRectF(slot.x() + 5, slot.y() + 1, 42, 56), tint,
                        image=not d.is_hw, label=mb)
@@ -271,8 +275,10 @@ class Sidebar(QWidget):
 
     def add(self, dev):
         t = SlotTile(dev)
+        # Adaptors first, then images, each in the order they came.
+        at = sum(1 for x in self.tiles.values() if x.dev.is_hw) if dev.is_hw else self.col.count() - 1
         self.tiles[dev.key] = t
-        self.col.insertWidget(self.col.count() - 1, t)
+        self.col.insertWidget(at, t)
         t.clicked.connect(self.select)
         t.manage.connect(lambda _d: self.manage_pro2.emit())
         t.menu.connect(self.menu)
@@ -295,7 +301,7 @@ class Sidebar(QWidget):
         self.selected.emit(dev)
 
     def _arrow(self, dev, step):
-        keys = list(self.tiles)
+        keys = sorted(self.tiles, key=lambda k: self.col.indexOf(self.tiles[k]))      # as shown
         i = keys.index(dev.key) + step
         if 0 <= i < len(keys):
             t = self.tiles[keys[i]]

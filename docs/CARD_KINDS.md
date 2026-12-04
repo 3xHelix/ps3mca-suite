@@ -107,3 +107,15 @@ card's table does not use, keeps its raw pages and puts them back exactly; the c
 Read-back off (`--no-readback`): 102 ms per 8 KB block, 78 KB/s, an 8 MB card in ~1 min 45 s (checked: 198 ms, ~3 min 22 s).
 Backup verified by the file (default since 2026-12-01): 99 s for 8 MB, against 197 s when the card is read twice
 (`--verify-card`). Every 128-byte piece already carries the adaptor's checksum and every PS2 page its ECC.
+
+## A MemCard PRO2 as the adaptor itself
+Plugged into the PC by USB in its adaptor mode, a PRO2 enumerates as the Sony adaptor (054c:02ea). It follows Sony's
+PS3 library rather than the adaptor: pages are read with AA 52 (the Sony adaptor answers that with 55 A4), and a card
+command it does not know is left unanswered, after which it answers nothing but AA 40 (with 55 AF) until the next
+AA 52. The program wakes it with a read of page 0 and then reads all pages that way (about 3 ms a page; an 8 MB
+backup takes about a minute). It is shown as "MemCard Pro2 acting as the adaptor", drawn as the PRO2 with its Manage
+screen (also while it has no card ready, which only it answers with 55 AF), and is read-only: writing through it (AA 57)
+has not been tried. Its replies leave out spare bytes 10 and 11, which are filled in from the data.
+Telling it from a Sony adaptor without opening it: the Sony adaptor's firmware answers string descriptor 1
+("Renesas") and 3 ("000000000000"), which its device descriptor does not list; the PRO2 copies the descriptor and
+refuses them. `ps3mca-cli adaptors` reports this as kind sony or emulator.

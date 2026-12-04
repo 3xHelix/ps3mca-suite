@@ -182,6 +182,82 @@ exported equal, neighbours unchanged, deleted again with the free space exactly 
 journalled, 213 s with --fast (the app now uses --fast for imports to 32-page cards). The write speed test is refused
 on these cards. test/card_kinds_test.py: power cut at every flash operation of a delete and through an import.
 
+## MemCard PRO2 as the adaptor itself, 2026-12-02
+Plugged into the PC by USB, a PRO2 in its adaptor mode enumerates as 054c:02ea (USB 1.1, same endpoints, no strings).
+In the state seen, AA 40 answered 55 AF (not 0/1/2) every time, and no AA 42 card command got any reply. 0xAF was taken
+for a PS2 card, so the app ran info, whose login retries waited 5 s per unanswered request for minutes; SIGTERM was only
+noted, not acted on, while opening. Now: AF (any type above 2) is PS3MCA_NOT_READY, open fails at once with code
+not_ready and watch reports {"present":false,"type":3}, shown in the app as "No card ready" and never read; after two
+requests in a row with no reply at all, further requests fail at once until AA 40 answers again (also not_ready); and
+a stop request cancels requests while the card is being opened (ps3mca_cancel). Simulated: FAKE_STATE=notready|mute.
+Later the same evening, FMCB card loaded on the PRO2 and read through it (read-only throughout):
+- 55 AF is not "no card": the PRO2's card-command path is jammed. A card command it does not know (our 8b MMCE ping,
+  and 81 23, the page-read start) is left unanswered; from then on no AA 42 command is answered and AA 40 says 55 AF,
+  however long one waits. One AA 52 page read (Sony's PS3 library's request, 9 bytes, 03 <page LE32> 55 2B) is
+  answered and puts it right. It was probably jammed from the app's first attempt or from being plugged in.
+- After a wake: login with the retail keys in slot 1, validate, termination code, GetSpecs all work. GetSpecs says 64
+  pages for the 8 MB card (megabits?, valid EDC). AA 52 answers in ~3 ms: 55 5A 10 02, 512 data bytes, then only 14
+  of the 16 spare bytes: spare bytes 10 and 11 are missing (the 10 sent equal the ECC computed from the data).
+- Now: wake() sends that read on 55 AF (before opening, and in watch) and after an unanswered MMCE ping (1 s wait);
+  a device that wakes so is an emulator acting as the adaptor (mc->bridge; maker mmce, mmce "bridge", volatile,
+  read-only: writing by AA 57 has not been tried). Its pages are read by AA 52, spare bytes 10-11 filled in from the
+  data (all ff on an erased page); its size comes from the superblock, else GetSpecs x 256.
+- Result: info in 2.5 s; backup of the FMCB card 61 s (the Sony adaptor: 99 s for the same size), no ECC errors,
+  check of the image clean (41 files, journal clean). Simulated: FAKE_STATE=pro2.
+
+- The app draws it as the PRO2 with its Manage screen (mmce "bridge" counts as a PRO2), also while no card is ready:
+  only a PRO2 answers AA 40 with 55 AF, and the "No card ready" page then offers Manage.
+
+## Two adaptors at once, 2026-12-04
+For a Sony adaptor and a PRO2 acting as one side by side; both enumerate as 054c:02ea with no serial number and the
+same bcdDevice, so an adaptor is named by its USB port ("BUS-PORT.PORT...", e.g. 3-1). `hw` stays the first adaptor in
+port order (numbers compared as numbers), `hw@PORT` is the one on that port, also for ps3mca-fuse; `adaptors` lists
+them without opening any. copy and verify take two adaptors when both are named by different ports (the core still
+holds one card at a time, so they are opened one after the other).
+watch: one thread per adaptor, each running the old loop on its own handle, callbacks one at a time under a mutex;
+events carry "port". An adaptor in use by another program is reported busy and retried each second, the others go on
+(before, the whole watch ended with busy). `{"ev":"adaptors","ports":[...]}` lists every adaptor plugged in, first and
+on change: a new watch is started after every command, and an adaptor unplugged meanwhile would otherwise never be
+reported gone. --skip leaves ports alone: an idle PRO2 is no longer polled, but the other adaptor still is (before,
+the whole watch was stopped). "No adaptor" is only said when none is plugged in, not when the only one is skipped.
+App: the first adaptor reported is the main device ("hw"); another one becomes a device of its own ("hw@PORT", shown
+after the main one as "Memory Card · USB 1-2") and is removed when unplugged unless mounted or busy. Every command
+names its adaptor by port once that is known (Device.arg, Guard.target). Still one hardware command at a time, and a
+mount of either adaptor holds both. Simulated: FAKE_CARD2 and FAKE_*2 in fake_usb.c (port 1-2), adaptors.json and
+no_adaptor@/busy@/not_ready@PORT in the GUI's fake tool. Seen on the real PRO2 alone (port 3-1): adaptors and watch.
+
+## Telling the adaptors apart, and fewer, quicker calls, 2026-12-04
+With a Sony adaptor (3-1) and a PRO2 acting as one (5-4.2) both plugged in, cards in each:
+- The two are byte for byte the same in every descriptor (lsusb -v, sysfs, raw descriptors). But Sony's firmware
+  answers string descriptors 1 ("Renesas") and 3 ("000000000000") that the device descriptor does not list; the
+  PRO2 refuses them (stall), ~2 ms either way, no claim, nothing reaches the card. `adaptors` and the watch's
+  `adaptors` event now carry kind sony/emulator; the app names them so ("Memory Card · Sony adaptor",
+  "MemCard PRO2") and makes the Sony one the main device whichever speaks first. Not used: GET_INTERFACE, which the
+  PRO2 leaves unanswered (500 ms timeout).
+- The PRO2's bulk OUT accepted nothing while an interrupt event (07) waited unread: a raw probe looked like a hung
+  device. Our open reads events first, so it was never affected.
+- Where the time went, per call (cat of a 964-byte file): Sony 932 ms, PRO2 2133 ms. Now 136 and 133 ms:
+  - reads of whole 16-page blocks for every cluster: read-only mounts now read single clusters (cat 67 -> 15 pages,
+    ls 355 -> 79, info 198 -> 94; writable mounts unchanged, they compare and rewrite whole blocks);
+  - the emulated card ID (~100 pages, 0.35 s on the PRO2) at every open: now only where it is used (info, the
+    check before a write, after a write); unchanged in what it hashes;
+  - the MMCE ping on the PRO2 as adaptor (1 s unanswered, then a wake): a page read (AA 52) is tried first, which
+    it answers at once and the Sony adaptor refuses at once (55 A4); wake no longer waits 50 ms for a second part;
+  - closing joined the removal watcher, which waited up to 200 ms on the interrupt endpoint: now 50 ms;
+  - a 50 ms settle sleep after claiming (claiming sends nothing): gone; 30 opens in a row on each adaptor fine;
+  - read-only opens no longer wait 250 ms for old events: the removal watcher ignores events for the first
+    300 ms (+150 ms per one seen) while the card is read. Writes and PS1 cards still wait.
+- Calls: a load was info, ls and two cats per save (each a login and a mount). Now `ls --info` and, for saves
+  whose icons are not cached, one `icons` call: a cold load of the 10-save Sony card ~25 s -> 5.7 s, of the
+  9-save PRO2 card ~45 s -> 3.3 s; a load with icons cached 0.94 s. If `icons` fails the app falls back to cat.
+- Found on the way (the fewer reads moved the simulated pulls): a card pulled while a writable mount read the
+  journal's marks made the failed reads count as torn marks, so the journal was "discarded", a write. Now only
+  ECC damage is a torn mark; any other failed read, or a card gone, stops the mount with nothing written. The
+  tests now also pull the card at the last read before the first erase or program. And info no longer dies when
+  the FreeMcBoot check meets a damaged folder: it reports the filesystem as damaged, as before.
+- Not changed: a Sony page read is 7 round trips (81 23, 4 x 81 43 of 128 bytes, the spare, 81 81) at ~1 ms each,
+  ~6.2 ms a page; larger 0x43 chunks saved 9% when tried. The PRO2 reads any page in ~3.5 ms, in order or not.
+
 ## Faster writes to large cards, 2026-12-02
 Measured with the simulated adaptor on a copy of the 128 MB card (FAKE_RLOG lists every page read and programmed):
 importing a 78 KB save read 4807 pages, 2032 of them two whole passes over the 512 KB allocation table (free space

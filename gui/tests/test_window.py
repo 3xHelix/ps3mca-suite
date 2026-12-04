@@ -42,7 +42,7 @@ class Loading(Case):
         self.assertTrue(all(s.icon_state == "ready" for s in self.hw.saves))
         self.assertEqual(self.hw.badge, ("ok", "Unmounted"))
         # Nothing that writes was run at startup.
-        self.assertTrue({c[0] for c in self.calls()} <= {"version", "watch", "info", "ls", "cat"})
+        self.assertTrue({c[0] for c in self.calls()} <= {"version", "watch", "info", "ls", "cat", "icons"})
         self.assertEqual(self.mount_calls(), [])
 
     def test_watch_returns_after_commands(self):
@@ -78,6 +78,25 @@ class Loading(Case):
         self.win.a["refresh"].trigger()
         self.settle()
         self.assertEqual(self.hw.presence, "empty")
+
+    def test_not_ready_result(self):
+        self.inject(info={"mode": "error", "code": "not_ready"})
+        self.win.a["refresh"].trigger()
+        self.settle()
+        self.assertEqual(self.hw.presence, "not_ready")
+
+    def test_not_ready_adaptor(self):
+        """A MemCard PRO2 posing as the adaptor with no card ready: shown, never read."""
+        flag = os.path.join(self.state, "not_ready")
+        open(flag, "w").close()
+        self.until(lambda: self.hw.presence == "not_ready")
+        self.settle()
+        self.assertEqual((self.hw.content, self.hw.badge), ("idle", ("off", "Not ready")))
+        self.assertTrue(self.hw.is_pro2)                # drawn as the PRO2, its screen opens Manage
+        self.assertEqual(self.win.content_state(self.hw, [], "")[3][0][0], "Manage")
+        os.unlink(flag)
+        self.until(lambda: self.hw.content == "ready")
+        self.assertFalse(self.hw.is_pro2)
 
     def test_hotplug(self):
         self.eject()
@@ -1202,6 +1221,44 @@ class MissingTool(Case):
         self.assertEqual(self.win.contents.state.title.text(), "ps3mca-cli was not found")
         self.studio.run(ops.make_create(self.studio, self.dir + "/x.ps2", 8, "ps2"))
         self.assertEqual(self.finish().code, "notstarted")
+
+
+class Icons(Case):
+    """A card's icons are read in one `icons` call, not two `cat`s per save; later from the cache."""
+
+    def before(self):
+        from ps3mca.settings import cache_dir
+        shutil.rmtree(os.path.join(cache_dir(), "icons"), ignore_errors=True)
+
+    def test_icons_in_one_call_then_from_the_cache(self):
+        # A cold start read the three saves' icons with one `icons`, never one `cat` per file.
+        hw_cats = lambda: [c for c in self.calls("cat") if c[1] == "hw"]
+        self.assertEqual(len(self.calls("icons")), 1)
+        self.assertEqual(hw_cats(), [])
+        self.assertTrue(all(s.title1 and s.thumb is not None for s in self.hw.saves))
+        # ...and the card and its list with one `ls --info`, not `info` and then `ls`.
+        self.assertEqual([c for c in self.calls("info") if c[1] == "hw"], [])
+        self.assertEqual([c[:3] for c in self.calls("ls") if c[1] == "hw"], [["ls", "hw", "--info"]])
+        only = self.calls("icons")[0]
+        self.assertEqual(only[:2], ["icons", "hw"])
+        self.assertIn("--only", only)
+        self.hw.clear()                                 # forget them: read again from the cache, not the card
+        self.studio.load(self.hw, user=True)
+        self.settle()
+        self.assertEqual((len(self.calls("icons")), hw_cats()), (1, []))
+        self.assertTrue(all(s.icon_state == "ready" for s in self.hw.saves))
+
+
+class IconsFallBack(Case):
+    def before(self):
+        from ps3mca.settings import cache_dir
+        shutil.rmtree(os.path.join(cache_dir(), "icons"), ignore_errors=True)
+        self.inject(icons={"mode": "error", "code": "io"})
+
+    def test_icons_fall_back_to_cat(self):
+        self.assertTrue(all(s.icon_state == "ready" for s in self.hw.saves))
+        cats = [c[2] for c in self.calls("cat") if c[1] == "hw"]
+        self.assertEqual(len(cats), 6, cats)            # icon.sys and the icon of each of three saves
 
 
 class Transfers(Case):

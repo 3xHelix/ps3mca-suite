@@ -200,13 +200,13 @@ class IconStage(QWidget):
             kind = d.badge[0]
             col = T.warn if kind == "rw" else T.err if kind == "error" else T.accent
             rr = QRectF(c.x() - 48, c.y() - 64, 96, 128)
-            if d.is_hw and not d.usable:
+            if d.is_pro2:
+                self._screen = paint_pro2(p, QRectF(c.x() - 56, c.y() - 80, 112, 160), col, hover=self._hot)
+            elif d.is_hw and not d.usable:
                 p.setPen(QPen(T.c(T.text3, 130), 1.4, Qt.PenStyle.DashLine))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawPath(card_path(rr))
                 icons.paint(p, "card", QRectF(c.x() - 18, c.y() - 18, 36, 36), T.text3, 1.4)
-            elif d.is_pro2:
-                self._screen = paint_pro2(p, QRectF(c.x() - 56, c.y() - 80, 112, 160), col, hover=self._hot)
             else:
                 mb = f"{d.info.nominal_mb}" if d.info and d.info.nominal_mb else None
                 paint_card(p, rr, col, image=not d.is_hw, label=mb)

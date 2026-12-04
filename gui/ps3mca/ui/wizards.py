@@ -894,7 +894,7 @@ class RestoreWizard(Wizard):
                                     rows + ([("Blocks written", str(n))] if isinstance(n, int) else []) +
                                     [("Duration", fmt_span(self.op.elapsed))])
         else:
-            early = o.code in ("stale", "mismatch", "confirm", "cancelled", "exists", "no_card", "auth",
+            early = o.code in ("stale", "mismatch", "confirm", "cancelled", "exists", "no_card", "not_ready", "auth",
                                "usage", "unsupported", "refused", "notstarted")
             self.result_page.result(
                 o, "Restore cancelled" if o.code == "cancelled" else "Restore failed", o.text, rows,
@@ -943,7 +943,7 @@ class CloneSource(Page):
         self.guard = None
 
     def problem(self):
-        d = self.wiz.studio.hw
+        d = self.wiz.hw
         r = readable_reason(d)
         if r:
             return f"The card cannot be used: {r}"
@@ -954,7 +954,7 @@ class CloneSource(Page):
         return ""
 
     def enter(self):
-        d = self.wiz.studio.hw
+        d = self.wiz.hw
         p = self.problem()
         self.guard = d.guard()
         self.kv.set([("Card ID", d.card_id or "–"), ("Size", d.info.size_text if d.info else "–"),
@@ -966,7 +966,7 @@ class CloneSource(Page):
 
     def ok(self):
         return not self.problem() and self.guard is not None and \
-            self.guard.generation == self.wiz.studio.hw.generation
+            self.guard.generation == self.wiz.hw.generation
 
 
 class CloneNote(Page):
@@ -1065,6 +1065,7 @@ class CloneWizard(Wizard):
     start_label = "Start reading"
 
     def __init__(self, main):
+        self.hw = main.studio.adaptor_dev(main.dev)        # the one adaptor the cards are swapped in
         super().__init__(main, "Clone a card", "Make an exact copy of a memory card.", "clone")
         self.pick = ClonePick(self)
         self.src, self.note = CloneSource(self), CloneNote(self)
@@ -1076,12 +1077,12 @@ class CloneWizard(Wizard):
         self.swap.b.clicked.connect(lambda: self._answer(True))
         self.target.b_again.clicked.connect(lambda: self._answer("again"))
         self.target.b_go.clicked.connect(self._write)
-        self.studio.hw.changed.connect(self._hw)
+        self.hw.changed.connect(self._hw)
 
     def next(self):
         if self.index == 0 and self.pick.mode in ("tofile", "tocard"):
             mode = self.pick.mode
-            hw = self.studio.hw
+            hw = self.hw
             self.close_now()
             w = BackupWizard(self.main, hw if not readable_reason(hw) else None, "Clone a card to a file", "clone") \
                 if mode == "tofile" else RestoreWizard(self.main, None, hw if not writable_reason(hw) else None)
@@ -1130,7 +1131,7 @@ class CloneWizard(Wizard):
         self._update()
 
     def _hw(self):
-        hw = self.studio.hw
+        hw = self.hw
         here = hw.usable
         self.swap.state.set("A card is in the adaptor. Make sure it is the target card." if here else
                             "Waiting for a card…")

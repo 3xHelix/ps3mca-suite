@@ -34,6 +34,7 @@
 #include "sha256.h"
 #include "mecha_emu.h"
 #include "config.h"
+#include "superblock.h"
 
 #include <libusb-1.0/libusb.h>
 #include <stdio.h>
@@ -45,6 +46,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <time.h>
 
 /* #define DEBUG 1 for verbose wire-level hex dump logging */
 #if DEBUG
@@ -106,6 +108,7 @@
  * ---------------------------------------------------------------------- */
 
 int ps3mca_open_error;
+int (*ps3mca_cancel)(void);
 
 static uint16_t r16(const uint8_t *buf)
 {
@@ -159,11 +162,15 @@ typedef struct {
     int                    known;        /* id[] is valid: card authenticated */
     uint8_t                id[16];       /* CardIV + CardMaterial, unique per card */
     int                    has_card;     /* set after successful init */
+    int                    silent;       /* requests in a row that got no reply at all */
+    int                    tmo;          /* reply timeout in ms for the next requests, 0: default */
+    int                    bridge;       /* the adaptor is itself a card emulator; see wake() */
 
     atomic_int             removed;      /* latched by any removal evidence */
     atomic_int             stop;
     pthread_t              watcher;
     int                    watching;
+    int64_t                grace_ms;     /* events before this (monotonic ms) are old ones */
 
     /* I/O buffer for USB transactions */
     uint8_t                buf[USBIO_BUFFER_SIZE];
@@ -202,6 +209,12 @@ static uint64_t now_ns(void)
 
 static int send_frame(ps3mca_ctx_t *mc, const uint8_t *mc_data, int mc_len)
 {
+    /* An adaptor that has let two requests in a row go unanswered will not answer
+     * the next either; waiting for each would take minutes. AA 40 clears this. */
+    if (mc->silent >= 2)
+        return -EIO;
+    if (ps3mca_cancel && ps3mca_cancel())
+        return -ECANCELED;
     if (ps3mca_timing) {
         t_cmd = mc_len > 1 ? mc_data[1] : 0;
         t_sent = now_ns();
@@ -244,14 +257,17 @@ static int recv_frame(ps3mca_ctx_t *mc, uint8_t *mc_data_out, int *mc_len_out,
     int transferred = 0;
     int r = libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN,
                                  mc->buf, USBIO_BUFFER_SIZE,
-                                 &transferred, PS3MCA_TIMEOUT_MS);
+                                 &transferred, mc->tmo ? (unsigned)mc->tmo : PS3MCA_TIMEOUT_MS);
     if (r != 0 && r != LIBUSB_ERROR_TIMEOUT) {
         fprintf(stderr, "[ps3mca] recv failed: %s\n", libusb_error_name(r));
         return -EIO;
     }
+    if (transferred == 0 && r == LIBUSB_ERROR_TIMEOUT)
+        mc->silent++;
     if (transferred < USBIO_DATA_HDRLEN) {
         return -EIO;
     }
+    mc->silent = 0;
 
     struct frame_hdr *hdr = (struct frame_hdr *)mc->buf;
     if (hdr->dev_data_lo != HDR_RESP_DEV_LO ||
@@ -319,7 +335,9 @@ static void latch_removed(ps3mca_ctx_t *mc)
         mc_on_removed();
 }
 
-/* Card type from the adaptor, or -1 if it gave no usable answer. */
+/* Card type from the adaptor (0 none, 1 PS1, 2 PS2), PS3MCA_NOT_READY, or -1 if it
+ * gave no usable answer. A MemCard PRO2 posing as the adaptor answers 55 AF while it
+ * has no card ready, and then leaves every card command unanswered. */
 static int card_status(ps3mca_ctx_t *mc)
 {
     uint8_t q[2] = { 0xaa, 0x40 }, a[64];
@@ -328,7 +346,44 @@ static int card_status(ps3mca_ctx_t *mc)
     if (libusb_bulk_transfer(mc->dev, PS3MCA_EP_OUT, q, 2, &n, 1000) != 0 ||
         libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN, a, sizeof(a), &n, 1000) != 0)
         return -1;
-    return n == 2 && a[0] == 0x55 ? a[1] : -1;
+    if (n != 2 || a[0] != 0x55)
+        return -1;
+    if (a[1] > 2)
+        return PS3MCA_NOT_READY;
+    mc->silent = 0;
+    return a[1];
+}
+
+/* A MemCard PRO2 acting as the adaptor (2026-12-02, its own USB port) leaves a card command it
+ * does not know unanswered, and from then on answers no card command and AA 40 with 55 AF. A
+ * one-page read (AA 52, which Sony's PS3 library uses and the Sony adaptor refuses) puts it
+ * right. Reads page 0, the superblock; writes nothing. 0 if it answered as such a device. */
+static int wake(ps3mca_ctx_t *mc)
+{
+    uint8_t q[9] = { 0xaa, 0x52, 0x03, 0, 0, 0, 0, 0x55, 0x2b }, a[USBIO_BUFFER_SIZE];
+    int n = 0, got = 0;
+
+    if (libusb_bulk_transfer(mc->dev, PS3MCA_EP_OUT, q, sizeof(q), &n, 1000) != 0 ||
+        libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN, a, sizeof(a), &n, 1500) != 0)
+        return -1;
+    /* The rest of the page, if it came in two parts (a refusal, 55 A4, has none). */
+    while (n >= 4 && a[0] == 0x55 && a[1] == 0x5a && n + got < 4 + 512 + 14 &&
+           libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN, a + 600, 64, &got, 50) == 0 && got)
+        ;
+    if (n < 4 || a[0] != 0x55 || a[1] != 0x5a)
+        return -1;
+    mc->silent = 0;
+    mc->bridge = 1;
+    return 0;
+}
+
+/* card_status(), waking an emulator that acts as the adaptor if it needs it. */
+static int awake_status(ps3mca_ctx_t *mc)
+{
+    int t = card_status(mc);
+    if (t == PS3MCA_NOT_READY && wake(mc) == 0)
+        t = card_status(mc);
+    return t;
 }
 
 /* 0 if the card has stayed put. A missing answer is not proof of removal. */
@@ -339,6 +394,13 @@ static int still_here(ps3mca_ctx_t *mc)
     return atomic_load(&mc->removed) ? -ENODEV : 0;
 }
 
+static int64_t now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 static void *watch(void *arg)
 {
     ps3mca_ctx_t *mc = arg;
@@ -346,7 +408,15 @@ static void *watch(void *arg)
     while (!atomic_load(&mc->stop) && !atomic_load(&mc->removed)) {
         uint8_t ev = 0;
         int n = 0;
-        int r = libusb_interrupt_transfer(mc->dev, PS3MCA_EP_INT, &ev, 1, &n, 200);
+        /* Short, as closing waits for it to end; an event that came is still seen (n), and
+         * one not yet fetched stays on the device until the next request. */
+        int r = libusb_interrupt_transfer(mc->dev, PS3MCA_EP_INT, &ev, 1, &n, 50);
+        if (n == 1 && mc->grace_ms && now_ms() < mc->grace_ms) {
+            /* From before we came (see watch_prepare): queued ones come one per poll. */
+            if (mc->grace_ms < now_ms() + 150)
+                mc->grace_ms = now_ms() + 150;
+            continue;
+        }
         if ((n == 1 && (ev == INT_REMOVED || ev == INT_INSERTED)) ||
             r == LIBUSB_ERROR_NO_DEVICE)
             latch_removed(mc);
@@ -375,9 +445,20 @@ static int watch_prepare(ps3mca_ctx_t *mc)
 {
     int t;
 
-    /* Before the login and before any ID is compared, so nothing is missed by it. */
-    drain_events(mc);
-    t = card_status(mc);
+    /* Before the login and before any ID is compared, so nothing is missed by it. Opening to
+     * read only, the watcher thread throws them away instead, for as long as the wait would
+     * have taken, while the card is already being read: a fifth of a second less per command.
+     * Writing (and PS1 cards) waits: no old event may ever stop a write. */
+    if (mc->writable || mc->want_ps1)
+        drain_events(mc);
+    else
+        mc->grace_ms = now_ms() + 300;
+    t = awake_status(mc);
+    if (t == PS3MCA_NOT_READY) {
+        fprintf(stderr, "[ps3mca] the adaptor has no card ready (it answered 55 AF)\n");
+        ps3mca_open_error = EAGAIN;
+        return -1;
+    }
     if (t == 0)
         fprintf(stderr, "[ps3mca] no card is inserted\n");
     else if (t == 1 && !mc->want_ps1)
@@ -521,9 +602,66 @@ static int card_get_specs(ps3mca_ctx_t *mc)
 
 #define CHUNK_SIZE  128
 
+/* One page by AA 52, as Sony's PS3 library reads, for an emulator acting as the adaptor (it
+ * leaves 81 23 unanswered). Its reply carries 528 bytes after the 55 5A header, but a PRO2 sends
+ * only 526: spare bytes 10 and 11 are missing (measured 2026-12-02; the 10 that come matched the
+ * ECC computed from the data). Those two are filled in from the data, so the ECC still checks and
+ * corrects the first three 128-byte chunks and the start of the last one. */
+static int bridge_read(ps3mca_ctx_t *mc, uint32_t page, uint8_t *data, uint8_t *spare)
+{
+    uint8_t q[9] = { 0xaa, 0x52, 0x03, 0, 0, 0, 0, 0x55, 0x2b }, a[USBIO_BUFFER_SIZE];
+    int n = 0, got = 0;
+    const int full = 4 + MC_PAGE_SIZE + SPARE_SIZE, part = full - 6;
+
+    if (ps3mca_cancel && ps3mca_cancel())
+        return -ECANCELED;
+    w32(&q[3], page);
+    if (libusb_bulk_transfer(mc->dev, PS3MCA_EP_OUT, q, sizeof(q), &n, 1000) != 0 ||
+        libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN, a, sizeof(a), &n, 1500) != 0)
+        return -EIO;
+    while (n < part && libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN, a + n, 64, &got, 200) == 0 && got)
+        n += got;                   /* in case it comes in more than one transfer */
+    if (n < part || a[0] != 0x55 || a[1] != 0x5a || r16(&a[2]) != MC_PAGE_SIZE + SPARE_SIZE)
+        return -EIO;
+    memcpy(data, a + 4, MC_PAGE_SIZE);
+    ecc_compute(data, spare);
+    if (n < full) {
+        static const uint8_t ff[10] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+        if (memcmp(a + 4 + MC_PAGE_SIZE, ff, 10) == 0)
+            memset(spare, 0xff, SPARE_SIZE);        /* an erased page */
+    }
+    memcpy(spare, a + 4 + MC_PAGE_SIZE, n >= full ? SPARE_SIZE : 10);
+    return 0;
+}
+
+/* The page count for an emulator acting as the adaptor: GetSpecs gave 64 on an 8 MB PRO2 card,
+ * apparently megabits. The superblock decides when there is one. 0, or -1 if unknown. */
+static int bridge_size(ps3mca_ctx_t *mc)
+{
+    uint8_t p[MC_PAGE_SIZE], spare[SPARE_SIZE];
+    ps2fs_superblock_t sb;
+    uint32_t mbit = mc->page_count * 256, from_sb = 0;
+
+    for (int t = 0; t < 3; t++)
+        if (bridge_read(mc, 0, p, spare) == 0) {
+            if (ecc_check(p, spare) >= 0 && superblock_parse(p, &sb, NULL) == 0 &&
+                sb.page_len == MC_PAGE_SIZE && sb.pages_per_cluster)
+                from_sb = sb.clusters_per_card * sb.pages_per_cluster;
+            break;
+        }
+    mc->page_count = from_sb ? from_sb : mbit;
+    if (from_sb && from_sb != mbit)
+        fprintf(stderr, "[ps3mca] size: %u pages by the superblock, GetSpecs suggested %u\n", from_sb, mbit);
+    return mc->page_count >= 16384 && mc->page_count <= 262144 &&
+           !(mc->page_count & (mc->page_count - 1)) ? 0 : -1;
+}
+
 static int page_data_read(ps3mca_ctx_t *mc, uint32_t page_num,
                           uint8_t *data_buf, uint8_t *ecc_buf)
 {
+    if (mc->bridge)
+        return bridge_read(mc, page_num, data_buf, ecc_buf);
+
     int count = mc->page_size / CHUNK_SIZE;
     int sparesize = mc->page_size >> 5;  /* page_size / 32 */
 
@@ -936,10 +1074,16 @@ static int card_authenticate(ps3mca_ctx_t *mc)
 static int mmce_ping(ps3mca_ctx_t *mc)
 {
     uint8_t cmd[7] = { 0x8b, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff }, re[16];
-    int n = 0;
+    int n = 0, silent = mc->silent;
 
-    if (send_recv(mc, cmd, sizeof(cmd), re, &n, sizeof(re)) != 0 || n != 7 ||
-        re[1] != 0xaa || re[2] != 0)
+    mc->tmo = 1000;                 /* the Sony adaptor answers at once, whatever the card */
+    int r = send_recv(mc, cmd, sizeof(cmd), re, &n, sizeof(re));
+    mc->tmo = 0;
+    if (r != 0 && mc->silent > silent && wake(mc) == 0) {
+        snprintf(mc->mmce, sizeof(mc->mmce), "bridge");     /* an emulator, model unknown */
+        return 1;
+    }
+    if (r != 0 || n != 7 || re[1] != 0xaa || re[2] != 0)
         return 0;
     snprintf(mc->mmce, sizeof(mc->mmce), "%02x%02x%02x", re[3], re[4], re[5]);
     return 1;
@@ -988,7 +1132,12 @@ static void login(ps3mca_ctx_t *mc)
         snprintf(mc->maker, sizeof(mc->maker), "%s", is_dev ? "sony" : "unknown");
         return;
     }
-    if (mmce_ping(mc))
+    /* An emulator acting as the adaptor answers Sony's page read at once (the Sony adaptor
+     * refuses it at once, 55 A4); the MMCE ping it would leave unanswered, costing 1 s. */
+    if (mc->bridge || (mc->silent < 2 && wake(mc) == 0)) {
+        snprintf(mc->mmce, sizeof(mc->mmce), "bridge");
+        snprintf(mc->maker, sizeof(mc->maker), "mmce");
+    } else if (mmce_ping(mc))
         snprintf(mc->maker, sizeof(mc->maker), "mmce");
     else
         snprintf(mc->maker, sizeof(mc->maker), "%s",
@@ -1049,6 +1198,11 @@ static int card_init(ps3mca_ctx_t *mc)
         return -ENODEV;
     }
 
+    if (mc->bridge && bridge_size(mc) != 0) {
+        fprintf(stderr, "[ps3mca] the emulator acting as the adaptor gave no usable card size\n");
+        return -ENOTSUP;
+    }
+
     /* Third-party cards that logged in and so have an identity can be written, whether they
      * erase 16 pages at a time or 32 (larger cards; see ps3mca_write_block). */
     if (strcmp(mc->maker, "third-party") == 0 && mc->known)
@@ -1059,8 +1213,9 @@ static int card_init(ps3mca_ctx_t *mc)
         return -ENOTSUP;
     }
 
-    /* Measured on a MemCard PRO2: standard blocks, and a switch looks like a removal. */
-    if (strcmp(mc->maker, "mmce") == 0 && mc->known && mc->block_size == MC_PAGES_PER_BLOCK &&
+    /* Measured on a MemCard PRO2: standard blocks, and a switch looks like a removal. Not when
+     * the emulator is itself the adaptor: writing that way has not been tried. */
+    if (strcmp(mc->maker, "mmce") == 0 && mc->known && !mc->bridge && mc->block_size == MC_PAGES_PER_BLOCK &&
         mc->page_count == 16384)
         mc->readonly = 0;
     mc->card_type = 2;  /* PS2 card */
@@ -1374,6 +1529,131 @@ static void ps3mca_close(void *ctx)
  * Constructor
  * ---------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------
+ * Which adaptor: by the USB port it is plugged into
+ * ---------------------------------------------------------------------- */
+
+const char *ps3mca_port;
+
+/* "BUS-PORT.PORT...", as Linux names USB devices. 0, or -1 if the port is not known. */
+static int port_name(libusb_device *d, char *out, size_t n)
+{
+    uint8_t p[8];
+    int k = libusb_get_port_numbers(d, p, 8), at;
+
+    if (k < 1)
+        return -1;
+    at = snprintf(out, n, "%u-%u", libusb_get_bus_number(d), p[0]);
+    for (int i = 1; i < k && at > 0 && (size_t)at < n; i++)
+        at += snprintf(out + at, n - at, ".%u", p[i]);
+    return at > 0 && (size_t)at < n ? 0 : -1;
+}
+
+/* Numbers compared as numbers, so that 1-2 comes before 1-10. */
+static int port_cmp(const char *a, const char *b)
+{
+    while (*a && *b) {
+        if (*a >= '0' && *a <= '9' && *b >= '0' && *b <= '9') {
+            unsigned long x = strtoul(a, (char **)&a, 10), y = strtoul(b, (char **)&b, 10);
+            if (x != y)
+                return x < y ? -1 : 1;
+        } else if (*a != *b) {
+            return (unsigned char)*a - (unsigned char)*b;
+        } else {
+            a++, b++;
+        }
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+/* The adaptors plugged in, in port order. Returns how many (at most max), or -1. */
+static int list_adaptors(libusb_context *ctx, char (*ports)[PS3MCA_PORT_LEN], libusb_device **devs, int max)
+{
+    libusb_device **all;
+    ssize_t n = libusb_get_device_list(ctx, &all);
+    int k = 0;
+
+    if (n < 0)
+        return -1;
+    for (ssize_t i = 0; i < n && k < max; i++) {
+        struct libusb_device_descriptor dd;
+        char name[PS3MCA_PORT_LEN] = { 0 };     /* compared whole (memcmp) */
+        if (libusb_get_device_descriptor(all[i], &dd) != 0 || dd.idVendor != PS3MCA_VID ||
+            dd.idProduct != PS3MCA_PID || port_name(all[i], name, sizeof(name)) != 0)
+            continue;
+        int at = k++;
+        while (at > 0 && port_cmp(ports[at - 1], name) > 0) {      /* insertion sort */
+            memcpy(ports[at], ports[at - 1], PS3MCA_PORT_LEN);
+            if (devs)
+                devs[at] = devs[at - 1];
+            at--;
+        }
+        memcpy(ports[at], name, PS3MCA_PORT_LEN);
+        if (devs)
+            devs[at] = libusb_ref_device(all[i]);
+    }
+    libusb_free_device_list(all, 1);
+    return k;
+}
+
+/* The adaptor on that port, or the first one if port is NULL. NULL if there is none. */
+static libusb_device_handle *open_adaptor(libusb_context *ctx, const char *port)
+{
+    char ports[PS3MCA_MAX_ADAPTORS][PS3MCA_PORT_LEN];
+    libusb_device *devs[PS3MCA_MAX_ADAPTORS];
+    libusb_device_handle *h = NULL;
+    int n = list_adaptors(ctx, ports, devs, PS3MCA_MAX_ADAPTORS);
+
+    for (int i = 0; i < n; i++) {
+        if (!h && (!port || strcmp(port, ports[i]) == 0) && libusb_open(devs[i], &h) != 0)
+            h = NULL;
+        libusb_unref_device(devs[i]);
+    }
+    return h;
+}
+
+/* What answers on that port, judged by a standard request on endpoint 0 that never reaches the
+ * card: the Sony adaptor's firmware has string descriptors (1 is "Renesas") that its device
+ * descriptor does not list; a MemCard PRO2 acting as one copies the descriptor and refuses them.
+ * Measured 2026-12-04, about 2 ms either way. Opening is enough, nothing is claimed. */
+static int adaptor_kind(libusb_device *d)
+{
+    libusb_device_handle *h;
+    unsigned char s[64];
+    int r;
+
+    if (libusb_open(d, &h) != 0)
+        return PS3MCA_KIND_UNKNOWN;
+    r = libusb_get_string_descriptor_ascii(h, 1, s, sizeof(s));
+    libusb_close(h);
+    return r > 0 ? PS3MCA_KIND_SONY : r == LIBUSB_ERROR_PIPE ? PS3MCA_KIND_EMULATOR : PS3MCA_KIND_UNKNOWN;
+}
+
+static int list_kinds(libusb_context *ctx, char (*ports)[PS3MCA_PORT_LEN], int *kinds, int max)
+{
+    libusb_device *devs[PS3MCA_MAX_ADAPTORS];
+    int n = list_adaptors(ctx, ports, devs, max < PS3MCA_MAX_ADAPTORS ? max : PS3MCA_MAX_ADAPTORS);
+
+    for (int i = 0; i < n; i++) {
+        kinds[i] = adaptor_kind(devs[i]);
+        libusb_unref_device(devs[i]);
+    }
+    return n;
+}
+
+int ps3mca_list(char (*ports)[PS3MCA_PORT_LEN], int *kinds, int max)
+{
+    libusb_context *ctx;
+    int n;
+
+    if (libusb_init(&ctx) != 0)
+        return -1;
+    libusb_set_option(ctx, LIBUSB_OPTION_LOG_LEVEL, LIBUSB_LOG_LEVEL_NONE);
+    n = list_kinds(ctx, ports, kinds, max);
+    libusb_exit(ctx);
+    return n;
+}
+
 mc_backend_t *ps3mca_backend_open(int writable, const char *mg_keys_path)
 {
     int have_keys = 0;
@@ -1416,8 +1696,10 @@ mc_backend_t *ps3mca_backend_open(int writable, const char *mg_keys_path)
     libusb_set_option(mc->usb_ctx, LIBUSB_OPTION_LOG_LEVEL, LIBUSB_LOG_LEVEL_WARNING);
 
     /* Find and open the adaptor */
-    mc->dev = libusb_open_device_with_vid_pid(mc->usb_ctx, PS3MCA_VID, PS3MCA_PID);
+    mc->dev = open_adaptor(mc->usb_ctx, ps3mca_port);
     if (!mc->dev) {
+        if (ps3mca_port)
+            fprintf(stderr, "[ps3mca] no adaptor on USB port %s\n", ps3mca_port);
         fprintf(stderr, "[ps3mca] PS3 Memory Card Adaptor not found (054c:02ea)\n"
                         "         Check the device is connected and you have permission.\n"
                         "         Install udev/99-ps3mca.rules and re-plug the adaptor.\n");
@@ -1449,8 +1731,7 @@ mc_backend_t *ps3mca_backend_open(int writable, const char *mg_keys_path)
         return NULL;
     }
 
-    /* Brief settle delay */
-    usleep(50000);
+    /* No settle delay: claiming sends nothing to the device (30 opens in a row on each adaptor, 2026-12-04). */
 
     /* Run card init sequence */
     r = watch_prepare(mc);
@@ -1458,9 +1739,16 @@ mc_backend_t *ps3mca_backend_open(int writable, const char *mg_keys_path)
         r = watch_start(mc);
     if (r == 0)
         r = card_init(mc);
-    if (r != 0 && mc->watching && ps3mca_open_error == EIO && !mc->known && card_status(mc) == 2) {
+    if (r != 0 && mc->watching && ps3mca_open_error == EIO && !mc->known && mc->silent < 2 &&
+        card_status(mc) == 2) {
         usleep(300000);             /* just inserted, perhaps */
         r = card_init(mc);
+    }
+    if (r != 0 && (ps3mca_open_error == EIO || ps3mca_open_error == EACCES)) {
+        if (ps3mca_cancel && ps3mca_cancel())
+            ps3mca_open_error = ECANCELED;
+        else if (mc->silent >= 2)
+            ps3mca_open_error = ETIMEDOUT;
     }
     if (r != 0) {
         fprintf(stderr, "[ps3mca] card init failed: %d — "
@@ -1589,7 +1877,7 @@ int ps3mca_bind(mc_backend_t *b, const uint8_t *header, uint32_t *offset, uint8_
 /* A MemCard PRO2 that switches cards reads as a PS1 card for about 60 ms. */
 static int settled_status(ps3mca_ctx_t *mc, int looks)
 {
-    int t = card_status(mc);
+    int t = awake_status(mc);
     for (int i = 0; t == 1 && i < looks; i++) {
         usleep(100000);
         t = card_status(mc);
@@ -1598,8 +1886,26 @@ static int settled_status(ps3mca_ctx_t *mc, int looks)
 }
 
 /* Returns 0 if stopped, -ENODEV when the adaptor is unplugged, or -EBUSY. */
-static int watch_adaptor(ps3mca_ctx_t *mc, int (*stop)(void),
-                         void (*adaptor)(int), void (*card)(int, int))
+static pthread_mutex_t watch_mu = PTHREAD_MUTEX_INITIALIZER;
+static void (*watch_adaptor_cb)(const char *, int);
+static void (*watch_card_cb)(const char *, int, int);
+
+/* The callbacks, one at a time. */
+static void tell_adaptor(const char *port, int present)
+{
+    pthread_mutex_lock(&watch_mu);
+    watch_adaptor_cb(port, present);
+    pthread_mutex_unlock(&watch_mu);
+}
+
+static void tell_card(const char *port, int present, int type)
+{
+    pthread_mutex_lock(&watch_mu);
+    watch_card_cb(port, present, type);
+    pthread_mutex_unlock(&watch_mu);
+}
+
+static int watch_adaptor(ps3mca_ctx_t *mc, const char *port, int (*stop)(void), atomic_int *shown)
 {
     uint8_t ev, junk[64];
     int n, last = -1, fails = 0, idle = 0, recheck = 0;
@@ -1608,7 +1914,8 @@ static int watch_adaptor(ps3mca_ctx_t *mc, int (*stop)(void),
     if (r != 0)
         return r == LIBUSB_ERROR_BUSY ? -EBUSY :
                r == LIBUSB_ERROR_NO_DEVICE ? -ENODEV : -EIO;
-    adaptor(1);
+    tell_adaptor(port, 1);
+    atomic_store(shown, 1);
     drain_events(mc);
     while (!stop()) {
         if (last < 0 || recheck > 0 || idle >= 10) {
@@ -1619,7 +1926,7 @@ static int watch_adaptor(ps3mca_ctx_t *mc, int (*stop)(void),
             if (t >= 0) {
                 fails = 0;
                 if (t != last)
-                    card(t != 0, t);
+                    tell_card(port, t == 1 || t == 2, t);
                 last = t;
             } else {
                 /* keep requests and replies in step */
@@ -1638,7 +1945,7 @@ static int watch_adaptor(ps3mca_ctx_t *mc, int (*stop)(void),
         if (n == 1 && (ev == INT_REMOVED || ev == INT_INSERTED)) {
             /* Out and back in between two looks is still a change. */
             if (ev == INT_REMOVED && last != 0) {
-                card(0, 0);
+                tell_card(port, 0, 0);
                 last = 0;
             }
             recheck = 5;               /* the type may take a moment to settle */
@@ -1653,40 +1960,180 @@ static int watch_adaptor(ps3mca_ctx_t *mc, int (*stop)(void),
     return r;
 }
 
-int ps3mca_watch(int (*stop)(void), void (*adaptor)(int), void (*card)(int, int))
-{
-    int r = 0, shown = -1;
-    ps3mca_ctx_t *mc = calloc(1, sizeof(*mc));
+/* One thread per adaptor. */
+typedef struct {
+    pthread_t thread;
+    atomic_int done, shown;         /* shown: told present (or busy) */
+    int r, running;
+    char port[PS3MCA_PORT_LEN];
+    ps3mca_ctx_t *mc;
+} watcher_t;
 
-    if (!mc)
-        return -ENOMEM;
-    if (libusb_init(&mc->usb_ctx) != 0) {
-        free(mc);
+static int (*watch_stop_cb)(void);
+
+static void *watch_one(void *arg)
+{
+    watcher_t *w = arg;
+    ps3mca_ctx_t *mc = w->mc;
+
+    mc->dev = open_adaptor(mc->usb_ctx, w->port);
+    w->r = mc->dev ? watch_adaptor(mc, w->port, watch_stop_cb, &w->shown) : -ENODEV;
+    if (mc->dev)
+        libusb_close(mc->dev);
+    mc->dev = NULL;
+    atomic_store(&w->done, 1);
+    return NULL;
+}
+
+/* Whether port is in the comma-separated list. */
+static int port_listed(const char *list, const char *port)
+{
+    size_t n = strlen(port);
+
+    for (const char *p = list; p && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL)
+        if (strncmp(p, port, n) == 0 && (p[n] == ',' || p[n] == '\0'))
+            return 1;
+    return 0;
+}
+
+const char *ps3mca_watch_skip;
+
+int ps3mca_watch(int (*stop)(void), void (*adaptor)(const char *port, int present),
+                 void (*card)(const char *port, int present, int type),
+                 void (*plugged)(char (*ports)[PS3MCA_PORT_LEN], const int *kinds, int n))
+{
+    char said[PS3MCA_MAX_ADAPTORS][PS3MCA_PORT_LEN];
+    int nsaid = -1;
+    watcher_t w[PS3MCA_MAX_ADAPTORS];
+    char busy[PS3MCA_MAX_ADAPTORS][PS3MCA_PORT_LEN];    /* told busy; "" if unused */
+    libusb_context *ctx;
+    int none_shown = 0;
+
+    if (libusb_init(&ctx) != 0)
         return -EIO;
-    }
-    libusb_set_option(mc->usb_ctx, LIBUSB_OPTION_LOG_LEVEL, LIBUSB_LOG_LEVEL_NONE);
+    libusb_set_option(ctx, LIBUSB_OPTION_LOG_LEVEL, LIBUSB_LOG_LEVEL_NONE);
+    memset(w, 0, sizeof(w));
+    memset(busy, 0, sizeof(busy));
+    watch_stop_cb = stop;
+    watch_adaptor_cb = adaptor;
+    watch_card_cb = card;
     while (!stop()) {
-        mc->dev = libusb_open_device_with_vid_pid(mc->usb_ctx, PS3MCA_VID, PS3MCA_PID);
-        if (mc->dev) {
-            r = watch_adaptor(mc, stop, adaptor, card);
-            libusb_close(mc->dev);
-            mc->dev = NULL;
-            if (r != -ENODEV)
-                break;
-            shown = -1;
+        char ports[PS3MCA_MAX_ADAPTORS][PS3MCA_PORT_LEN];
+        int n = list_adaptors(ctx, ports, NULL, PS3MCA_MAX_ADAPTORS), started = 0, any = 0, pending = 0, skipped = 0;
+
+        if (n < 0)
+            n = 0;
+        /* Every adaptor plugged in, watched or not: a list that is not the last one said. */
+        if (plugged && (n != nsaid || memcmp(said, ports, (size_t)n * PS3MCA_PORT_LEN) != 0)) {
+            char again[PS3MCA_MAX_ADAPTORS][PS3MCA_PORT_LEN];
+            int kinds[PS3MCA_MAX_ADAPTORS];
+            /* Asked of each only when the list changes; the order is the same port order. */
+            if (list_kinds(ctx, again, kinds, PS3MCA_MAX_ADAPTORS) != n || memcmp(again, ports, (size_t)n * PS3MCA_PORT_LEN))
+                for (int i = 0; i < n; i++)
+                    kinds[i] = PS3MCA_KIND_UNKNOWN;
+            memcpy(said, ports, (size_t)n * PS3MCA_PORT_LEN);
+            nsaid = n;
+            pthread_mutex_lock(&watch_mu);
+            plugged(ports, kinds, n);
+            pthread_mutex_unlock(&watch_mu);
         }
-        r = 0;
-        if (shown != 0) {
-            adaptor(0);
-            card(0, 0);
-            shown = 0;
+        /* New ones. */
+        for (int k = 0; k < n; k++) {
+            int have = 0, slot = -1;
+            if ((ps3mca_port && strcmp(ps3mca_port, ports[k]) != 0) || port_listed(ps3mca_watch_skip, ports[k])) {
+                skipped += port_listed(ps3mca_watch_skip, ports[k]);
+                continue;
+            }
+            for (int i = 0; i < PS3MCA_MAX_ADAPTORS; i++) {
+                if (w[i].running && strcmp(w[i].port, ports[k]) == 0)
+                    have = 1;
+                if (!w[i].running && slot < 0)
+                    slot = i;
+            }
+            if (have || slot < 0 || !(w[slot].mc = calloc(1, sizeof(ps3mca_ctx_t))))
+                continue;
+            w[slot].mc->usb_ctx = ctx;
+            memcpy(w[slot].port, ports[k], PS3MCA_PORT_LEN);
+            atomic_store(&w[slot].done, 0);
+            atomic_store(&w[slot].shown, 0);
+            if (pthread_create(&w[slot].thread, NULL, watch_one, &w[slot]) != 0) {
+                free(w[slot].mc);
+                continue;
+            }
+            w[slot].running = 1;
+            started++;
+        }
+        /* Before saying there is none, give new watchers time to say there is one. */
+        for (int t = 0; t < 40 && !stop(); t++) {
+            pending = 0;
+            for (int i = 0; i < PS3MCA_MAX_ADAPTORS; i++)
+                pending |= w[i].running && !atomic_load(&w[i].shown) && !atomic_load(&w[i].done);
+            if (!pending || !started)
+                break;
+            usleep(50000);
+        }
+        /* Finished watchers: unplugged, or in use by another program (also those just started). */
+        for (int i = 0; i < PS3MCA_MAX_ADAPTORS; i++) {
+            if (!w[i].running || !atomic_load(&w[i].done))
+                continue;
+            pthread_join(w[i].thread, NULL);
+            w[i].running = 0;
+            free(w[i].mc);
+            int b = -1, freeb = -1;
+            for (int j = 0; j < PS3MCA_MAX_ADAPTORS; j++) {
+                if (busy[j][0] && strcmp(busy[j], w[i].port) == 0)
+                    b = j;
+                if (!busy[j][0] && freeb < 0)
+                    freeb = j;
+            }
+            if (w[i].r == -EBUSY) {
+                if (b < 0 && freeb >= 0) {
+                    memcpy(busy[freeb], w[i].port, PS3MCA_PORT_LEN);
+                    tell_adaptor(w[i].port, PS3MCA_ADAPTOR_BUSY);
+                    tell_card(w[i].port, 0, 0);
+                }
+            } else if (b >= 0 || atomic_load(&w[i].shown)) {
+                if (b >= 0)
+                    busy[b][0] = 0;
+                tell_adaptor(w[i].port, 0);
+                tell_card(w[i].port, 0, 0);
+            }
+        }
+        /* Busy ones that were unplugged, or that a watcher now has. */
+        for (int j = 0; j < PS3MCA_MAX_ADAPTORS; j++) {
+            int here = 0;
+            if (!busy[j][0])
+                continue;
+            for (int k = 0; k < n; k++)
+                here |= strcmp(ports[k], busy[j]) == 0;
+            for (int i = 0; i < PS3MCA_MAX_ADAPTORS; i++)
+                if (w[i].running && atomic_load(&w[i].shown) && strcmp(w[i].port, busy[j]) == 0)
+                    busy[j][0] = 0;         /* it said present itself */
+            if (busy[j][0] && !here) {
+                tell_adaptor(busy[j], 0);
+                tell_card(busy[j], 0, 0);
+                busy[j][0] = 0;
+            }
+        }
+        for (int i = 0; i < PS3MCA_MAX_ADAPTORS; i++)
+            any |= (w[i].running && atomic_load(&w[i].shown) && !atomic_load(&w[i].done)) || busy[i][0];
+        if (any || skipped) {           /* one left alone is still there */
+            none_shown = 0;
+        } else if (!none_shown && !pending) {
+            tell_adaptor(NULL, 0);
+            tell_card(NULL, 0, 0);
+            none_shown = 1;
         }
         for (int i = 0; i < 10 && !stop(); i++)
             usleep(100000);
     }
-    libusb_exit(mc->usb_ctx);
-    free(mc);
-    return r;
+    for (int i = 0; i < PS3MCA_MAX_ADAPTORS; i++)
+        if (w[i].running) {
+            pthread_join(w[i].thread, NULL);
+            free(w[i].mc);
+        }
+    libusb_exit(ctx);
+    return 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -1824,7 +2271,7 @@ static ps1hw_t *ps1_attach(void)
         return NULL;
     }
     libusb_set_option(mc->usb_ctx, LIBUSB_OPTION_LOG_LEVEL, LIBUSB_LOG_LEVEL_NONE);
-    mc->dev = libusb_open_device_with_vid_pid(mc->usb_ctx, PS3MCA_VID, PS3MCA_PID);
+    mc->dev = open_adaptor(mc->usb_ctx, ps3mca_port);
     int r = mc->dev ? libusb_claim_interface(mc->dev, PS3MCA_INTERFACE) : 0;
     if (!mc->dev || r != 0) {
         ps3mca_open_error = !mc->dev ? ENODEV : r == LIBUSB_ERROR_BUSY ? EBUSY : EIO;

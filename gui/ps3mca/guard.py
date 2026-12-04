@@ -31,11 +31,20 @@ def is_fake(program):
     return os.path.dirname(real) == TESTS_DIR and os.path.basename(real).startswith("fake_")
 
 
+def is_hw_name(a):
+    """An adaptor as the tool names it: "hw" (the first one) or "hw@PORT"."""
+    return isinstance(a, str) and (a == "hw" or a.startswith("hw@"))
+
+
+def has_hw(args):
+    return any(is_hw_name(a) for a in args)
+
+
 def check_command(program, args):
     """Called before every process start. Raises Refused."""
-    if "hw" in args and no_hardware:
+    if has_hw(args) and no_hardware:
         raise Refused("Hardware access is disabled for this run.")
-    if "hw" in args and testing() and not is_fake(program):
+    if has_hw(args) and testing() and not is_fake(program):
         raise Refused("Refusing to touch hardware from a test run.")
 
 
@@ -49,7 +58,7 @@ def _in_tmp(path):
 def check_mount(program, source, mountpoint):
     if not testing() or is_fake(program):
         return
-    if source == "hw" or not _in_tmp(mountpoint):
+    if is_hw_name(source) or not _in_tmp(mountpoint):
         raise Refused("Refusing to mount or unmount this from a test run.")
 
 

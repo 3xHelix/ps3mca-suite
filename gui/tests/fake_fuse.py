@@ -13,7 +13,7 @@ opts = []
 if args[0] == "-o":
     opts, args = args[1].split(","), args[2:]
 src, mp = args
-if src == "hw" and os.path.exists(os.path.join(STATE, "hw.lock")):
+if (src == "hw" or src.startswith("hw@")) and os.path.exists(os.path.join(STATE, "hw.lock")):
     with open(os.path.join(STATE, "OVERLAP"), "a") as f:
         f.write("fuse\n")
 if os.path.exists(os.path.join(STATE, "fuse_fails")):

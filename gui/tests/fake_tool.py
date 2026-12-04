@@ -46,7 +46,48 @@ def stat_sig(p):
         return None
 
 
-def watch(world):
+def watch_ports(world, skip):
+    """adaptors.json names the adaptors: events carry their port. no_adaptor@PORT unplugs one, busy@PORT
+    has another program hold it, not_ready@PORT has no card ready, slow@PORT is reported 0.25 s late."""
+    last, parent, none_said, said, t0 = {}, os.getppid(), False, None, time.monotonic()
+    while not stop and os.getppid() == parent:
+        plugged = [p for p in world.ports() if not os.path.exists(os.path.join(STATE, "no_adaptor@" + p))]
+        if plugged != said:
+            said = plugged
+            kinds = world.kinds()
+            emit({"ev": "adaptors", "ports": plugged, "kinds": [kinds.get(p, "sony") for p in plugged]})
+        here = [p for p in plugged if p not in skip]
+        for p in list(last):
+            if p not in here:
+                del last[p]
+                emit({"ev": "adaptor", "present": False, "port": p})
+                emit({"ev": "card", "present": False, "type": 0, "port": p})
+        if not here and not none_said:
+            emit({"ev": "adaptor", "present": False})
+            emit({"ev": "card", "present": False, "type": 0})
+        none_said = not here
+        for p in here:
+            if os.path.exists(os.path.join(STATE, "slow@" + p)) and time.monotonic() - t0 < .25:
+                continue                        # like a real adaptor's thread, a moment later
+            busy = os.path.exists(os.path.join(STATE, "busy@" + p))
+            card = "busy" if busy else 3 if os.path.exists(os.path.join(STATE, "not_ready@" + p)) else \
+                os.path.exists(world.hw_path("hw@" + p))
+            if last.get(p, "gone") == card:
+                continue
+            if busy:
+                emit({"ev": "adaptor", "present": True, "busy": True, "port": p})
+                emit({"ev": "card", "present": False, "type": 0, "port": p})
+            else:
+                if p not in last or last[p] == "busy":
+                    emit({"ev": "adaptor", "present": True, "port": p})
+                emit({"ev": "card", "present": card is True, "type": 3 if card == 3 else 2 if card else 0, "port": p})
+            last[p] = card
+        time.sleep(.03)
+
+
+def watch(world, skip=()):
+    if world.ports():
+        return watch_ports(world, skip)
     last = adaptor = object()
     parent = os.getppid()
     while not stop and os.getppid() == parent:
@@ -54,10 +95,10 @@ def watch(world):
         if a != adaptor:
             adaptor = a
             emit({"ev": "adaptor", "present": a})
-        p = a and os.path.exists(world.hw_path())
+        p = a and (3 if os.path.exists(os.path.join(STATE, "not_ready")) else os.path.exists(world.hw_path()))
         if p != last:
             last = p
-            emit({"ev": "card", "present": bool(p), "type": 2 if p else 0})
+            emit({"ev": "card", "present": p is True, "type": 3 if p == 3 else 2 if p else 0})
         time.sleep(.03)
     if inject_for("watch").get("mode") == "stubborn":
         time.sleep(3)
@@ -70,9 +111,11 @@ def main():
     world = virtual.DiskWorld(STATE)
     cmd = argv[0]
     inj = inject_for(cmd)
+    if cmd == "ls" and "--info" in argv and not inj:
+        inj = inject_for("info")                # ls --info also does what info does
     mode = inj.get("mode")
     # Only one process may use the adaptor at a time: overlap is a bug in the GUI.
-    uses_hw = "hw" in argv[1:] or cmd == "watch"
+    uses_hw = any(a == "hw" or a.startswith("hw@") for a in argv[1:]) or cmd == "watch"
     lock = os.path.join(STATE, "hw.lock")
     with open(os.path.join(STATE, "calls.log"), "a") as f:
         f.write(json.dumps(argv) + "\n")
@@ -112,7 +155,12 @@ def body(world, cmd, argv, mode, inj):
         emit({"ev": "error", "code": "cancelled", "msg": "cancelled"})
         return 1
     if cmd == "watch":
-        watch(world)
+        skip = argv[argv.index("--skip") + 1].split(",") if "--skip" in argv else ()
+        watch(world, skip)
+        if inject_for("watch").get("mode") == "stubborn" and world.ports():
+            time.sleep(3)
+        if world.ports():
+            emit({"ev": "result"})
         return 0
     world.speed = 60.0
     if mode == "slow":

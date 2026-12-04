@@ -12,6 +12,8 @@ import math
 import os
 import struct
 
+from .guard import is_hw_name
+
 MAGIC = b"FAKEPS2\n"
 DIRENT = 512
 
@@ -250,7 +252,7 @@ class World:
         self.adaptor = True
 
     def load(self, src):
-        if src == "hw":
+        if is_hw_name(src):
             if not self.hw or not self.hw.present:
                 raise ToolFail("no_card", "no memory card in the adaptor")
             return self.hw
@@ -259,7 +261,7 @@ class World:
         return self.images[src]
 
     def store(self, src, card):
-        if src != "hw":
+        if not is_hw_name(src):
             self.images[src] = card
 
     def exists(self, path):
@@ -281,20 +283,21 @@ def _kb(card):
 def info(card, src):
     mb = max(8, round(card.total_kb / 1000 / 8) * 8) if card.total_kb >= 8000 else 8
     clusters = mb * 1024
-    return {"kind": "hw" if src == "hw" else "image", "path": src, "format": card.format,
+    return {"kind": "hw" if is_hw_name(src) else "image", "path": src, "format": card.format,
             "total_bytes": clusters * 1024, "pages": clusters * 2, "page_size": 512,
             "pages_per_cluster": 2, "cluster_size": 1024, "pages_per_block": 16,
             "clusters": clusters, "alloc_offset": 49, "alloc_end": clusters - 65,
             "max_alloc": clusters - 191, "rootdir": 0, "ifc": [8 + i for i in range(mb // 8)],
             "bad_blocks": card.bad, "backup_blocks": [clusters // 8 - 1, clusters // 8 - 2],
-            "version": "1.2.0.0", "flags": 0x2B, "ecc": card.format == "ps2" or src == "hw",
+            "version": "1.2.0.0", "flags": 0x2B, "ecc": card.format == "ps2" or is_hw_name(src),
             "card_type": 2, "free_kb": _kb(card), "used_kb": card.used(),
-            "total_kb": card.total_kb, "card_id": card.card_id if src == "hw" else None,
-            "auth": card.auth if src == "hw" else "none", "system": "ps2",
-            "maker": getattr(card, "maker", "sony") if src == "hw" else "", "mmce": getattr(card, "mmce", ""),
-            "login": "developer" if src == "hw" else "", "readonly": getattr(card, "readonly", False), "journal": card.journal,
+            "total_kb": card.total_kb, "card_id": card.card_id if is_hw_name(src) else None,
+            "auth": card.auth if is_hw_name(src) else "none", "system": "ps2",
+            "maker": getattr(card, "maker", "sony") if is_hw_name(src) else "", "mmce": getattr(card, "mmce", ""),
+            "login": "developer" if is_hw_name(src) else "", "readonly": getattr(card, "readonly", False),
+            "volatile": getattr(card, "volatile", False), "journal": card.journal,
             "formatted": card.formatted, "fault": "" if card.formatted else "superblock", "fmcb": card.fmcb,
-            "keyfile": "~/.config/ps3mca/ps3mca.ini" if src == "hw" else ""}
+            "keyfile": "~/.config/ps3mca/ps3mca.ini" if is_hw_name(src) else ""}
 
 
 def entries(card):
@@ -336,7 +339,7 @@ def _opt(args, name, value=True):
 
 def run(world, argv):
     args = list(argv)
-    o = {n: _opt(args, "--" + n) for n in ("confirm-id", "pre-backup", "format", "as", "size", "keys")}
+    o = {n: _opt(args, "--" + n) for n in ("confirm-id", "pre-backup", "format", "as", "size", "keys", "only")}
     overwrite = _opt(args, "--overwrite", False)
     blind = _opt(args, "--no-readback", False)
     by_card = _opt(args, "--verify-card", False)
@@ -345,13 +348,13 @@ def run(world, argv):
     cmd, a = args[0], args[1:]
 
     def confirm(dst):
-        if dst == "hw":
-            c = world.load("hw")
+        if is_hw_name(dst):
+            c = world.load(dst)
             if o["confirm-id"] != c.card_id:
                 raise ToolFail("confirm", "the card in the adaptor is not the confirmed one")
 
     def prebackup(dst):
-        if dst == "hw" and not o["pre-backup"] and not (cmd == "format" and "--no-pre-backup" in args):
+        if is_hw_name(dst) and not o["pre-backup"] and not (cmd == "format" and "--no-pre-backup" in args):
             raise ToolFail("usage", "--pre-backup is required")
         p = o["pre-backup"]
         if p:
@@ -370,7 +373,8 @@ def run(world, argv):
         yield .25 / world.speed, {"ev": "result", **info(c, a[0])}
     elif cmd == "ls":
         c = world.load(a[0])
-        yield .25 / world.speed, {"ev": "result", "entries": entries(c)}
+        extra = {"info": {"ev": "info", **info(c, a[0])}} if _opt(args, "--info", False) or "--info" in argv else {}
+        yield .25 / world.speed, {"ev": "result", "entries": entries(c), **extra}
     elif cmd == "cat":
         c = world.load(a[0])
         d, _, f = a[1].partition("/")
@@ -382,6 +386,34 @@ def run(world, argv):
                                   "cancellable": True}
         world.write_file(a[2], c.saves[d].files[f])
         yield 0, {"ev": "result", "size": len(c.saves[d].files[f])}
+    elif cmd == "icons":
+        c = world.load(a[0])
+        want = None
+        if o["only"]:
+            with open(o["only"], encoding="utf-8") as f:
+                want = set(f.read().splitlines())
+        out = []
+        for i, (d, s) in enumerate(c.saves.items()):
+            if want is not None and d not in want:
+                continue
+            e = {"folder": d}
+            sys_name = next((f for f in s.files if f.lower() == "icon.sys"), None)
+            if sys_name:
+                data = s.files[sys_name]
+                p = os.path.join(a[1], f"{i}.sys")
+                with open(p, "wb") as f:
+                    f.write(data)
+                e.update(sys_path=f"{d}/{sys_name}", sys_file=p)
+                n = data[260:324].split(b"\0")[0].decode("ascii", "replace") if len(data) >= 324 else ""
+                ico = next((f for f in s.files if n and f.lower() == n.lower()), None)
+                if ico:
+                    p = os.path.join(a[1], f"{i}.ico")
+                    with open(p, "wb") as f:
+                        f.write(s.files[ico])
+                    e.update(icon_path=f"{d}/{ico}", icon_file=p)
+            out.append(e)
+        yield .03 / world.speed, {"ev": "progress", "phase": "read", "done": 1, "total": 1, "cancellable": True}
+        yield 0, {"ev": "result", "icons": out}
     elif cmd == "put":
         confirm(a[0])
         c = world.load(a[0])
@@ -402,7 +434,7 @@ def run(world, argv):
         c.saves[d].files[f] = data
         world.store(a[0], c)
         yield 0, {"ev": "result", "path": f"{d}/{f}", "bytes": len(data), "replaced": old is not None,
-                  "verified": not (blind and a[0] == "hw"), "sha256": hashlib.sha256(data).hexdigest()}
+                  "verified": not (blind and is_hw_name(a[0])), "sha256": hashlib.sha256(data).hexdigest()}
     elif cmd == "export":
         c = world.load(a[0])
         if a[1] not in c.saves:
@@ -477,7 +509,7 @@ def run(world, argv):
         d.clone_content(img)
         world.store(dst, d)
         yield from _steps(world, "Verifying", 1024, 1.0, False)
-        yield 0, {"ev": "result", "blocks_written": 212, "verified": not (blind and a[1] == "hw"), "sha256": digest(d)}
+        yield 0, {"ev": "result", "blocks_written": 212, "verified": not (blind and is_hw_name(a[1])), "sha256": digest(d)}
     elif cmd == "verify":
         x, y = world.load(a[0]), world.load(a[1])
         yield from _steps(world, "Comparing", 8192, 1.5, True)
@@ -634,27 +666,47 @@ class DiskWorld(World):
         super().__init__()
         self.state = state
 
-    def hw_path(self):
-        return os.path.join(self.state, "hw.json")
+    def ports(self):
+        """The adaptors plugged in, if the test names them (adaptors.json); the first one's card is hw.json."""
+        try:
+            with open(os.path.join(self.state, "adaptors.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return []
+
+    def kinds(self):
+        """kinds.json: {port: "sony" | "emulator"} (default sony)."""
+        try:
+            with open(os.path.join(self.state, "kinds.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def hw_path(self, src="hw"):
+        ports = self.ports()
+        port = src[3:] if src.startswith("hw@") else None
+        if port is None or (ports and port == ports[0]):
+            return os.path.join(self.state, "hw.json")
+        return os.path.join(self.state, f"hw@{port}.json")
 
     def load(self, src):
         try:
-            if src == "hw":
-                with open(self.hw_path()) as f:
+            if is_hw_name(src):
+                with open(self.hw_path(src)) as f:
                     return VCard.from_json(json.load(f))
             with open(src, "rb") as f:
                 if f.read(len(MAGIC)) != MAGIC:
                     raise ToolFail("badfs", "not a memory card image")
                 return VCard.from_json(json.loads(f.read()))
         except FileNotFoundError:
-            raise ToolFail("no_card" if src == "hw" else "notfound",
-                           "no memory card" if src == "hw" else "no such file") from None
+            raise ToolFail("no_card" if is_hw_name(src) else "notfound",
+                           "no memory card" if is_hw_name(src) else "no such file") from None
 
     def store(self, src, card):
-        path = self.hw_path() if src == "hw" else src
+        path = self.hw_path(src) if is_hw_name(src) else src
         tmp = path + ".tmp"
         with open(tmp, "wb") as f:
-            f.write((b"" if src == "hw" else MAGIC) + json.dumps(card.to_json()).encode())
+            f.write((b"" if is_hw_name(src) else MAGIC) + json.dumps(card.to_json()).encode())
         os.replace(tmp, path)
 
     def exists(self, path):

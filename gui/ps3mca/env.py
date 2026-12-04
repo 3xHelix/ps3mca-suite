@@ -5,7 +5,7 @@ import shutil
 
 from PySide6.QtCore import QTimer
 
-from . import hw, mounts, plat, tool, virtual
+from . import guard, hw, mounts, plat, tool, virtual
 from .model import file_sig
 from .mounts import LauncherLock, MountBackend, MountInfo, MountProbe, MountTask, UnmountTask
 from .tasks import Outcome, Progress, Task, failure
@@ -47,13 +47,13 @@ class RealEnv:
         return os.path.expanduser(self.settings.keys_path)
 
     def task(self, args, label, writes=False):
-        if "hw" in args[1:]:
+        if guard.has_hw(args[1:]):
             args = [*args, *([] if self.settings.readback or not writes else ["--no-readback"]),
                     *(["--verify-card"] if self.settings.verify_card else [])]
         return tool.ToolTask(self.tool, args, label, writes, self.keys())
 
-    def watch(self, on_card, on_adaptor):
-        return tool.WatchTask(self.tool, on_card, on_adaptor)
+    def watch(self, on_card, on_adaptor, skip=(), on_ports=None):
+        return tool.WatchTask(self.tool, on_card, on_adaptor, skip=skip, on_ports=on_ports)
 
     def mount_task(self, source, mountpoint, rw):
         if plat.IS_WIN:
@@ -88,7 +88,7 @@ class RealEnv:
 
 class DemoTask(Task):
     def __init__(self, world, args, label, writes=False):
-        super().__init__(label, uses_hw="hw" in args, writes=writes)
+        super().__init__(label, uses_hw=guard.has_hw(args), writes=writes)
         self.world, self.args = world, args
         self._stop = False
 
@@ -168,7 +168,7 @@ class DemoProbe:
 
 class DemoMount(Task):
     def __init__(self, probe, source, mountpoint, rw):
-        super().__init__("Mounting", uses_hw=source == "hw", writes=rw)
+        super().__init__("Mounting", uses_hw=guard.is_hw_name(source), writes=rw)
         self.kind = "mount"
         self.probe, self.source, self.mp, self.rw = probe, source, mountpoint, rw
 
@@ -285,7 +285,7 @@ class DemoEnv:
     def task(self, args, label, writes=False):
         return DemoTask(self.world, args, label, writes)
 
-    def watch(self, on_card, on_adaptor):
+    def watch(self, on_card, on_adaptor, skip=(), on_ports=None):
         return DemoWatch(self.world, on_card, on_adaptor)
 
     def mount_task(self, source, mountpoint, rw):

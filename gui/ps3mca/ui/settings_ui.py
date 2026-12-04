@@ -485,7 +485,7 @@ class Pro2FmcbSheet(Sheet):
             return
         img = self.studio.open_image(self.path())
         d = self.main.dev if self.main.dev is not img else None
-        hw = self.studio.hw
+        hw = self.studio.pro2_dev()
         target = d if d is not None and (d.sd or (d.is_hw and d.info and d.info.volatile)) else \
             hw if hw.info and hw.info.volatile and not writable_reason(hw) else None
         self.close_now()
@@ -651,7 +651,7 @@ class FmcbSheet(Sheet):
                          "chip", T.violet, 940, 640)
         self.main, self.studio = main, main.studio
         self.nam = QNetworkAccessManager(self)
-        hw = self.studio.hw
+        hw = self.studio.adaptor_dev(main.dev)
         has = hw.usable and hw.fmcb
         self.state = Callout("ok" if has else "info", "", None)
         self.state.set(f"FreeMcBoot is installed on the card {hw.card_id or ''}.".replace(" .", ".") if has else
@@ -706,7 +706,7 @@ class FmcbSheet(Sheet):
         self.installer.msg.setStyleSheet(f"color: {T.err if bad else T.text2};")
 
     def _why_not(self):
-        hw = self.studio.hw
+        hw = self.studio.adaptor_dev(self.main.dev)
         w = writable_reason(hw)
         if not w and (hw.ps1 or not hw.info or hw.info.maker != "sony" or hw.info.volatile):
             w = "Only cards that answer like a Sony PS2 card. For the MemCard PRO2 use the prebuilt memory card."
@@ -728,7 +728,7 @@ class FmcbSheet(Sheet):
             pkg = Package(folder)
         except (PackageError, OSError) as e:
             return self._say(str(e), True)
-        hw, main = self.studio.hw, self.main
+        hw, main = self.studio.adaptor_dev(self.main.dev), self.main
         clash = [n for n, _m, _f in LAYOUT if n in {s.name for s in hw.saves}]
         if clash:
             return self._say("The card already has " + ", ".join(clash) + ". Format it or delete them first.", True)

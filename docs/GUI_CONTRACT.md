@@ -22,12 +22,16 @@ else. Run: `gui/ps3mca-suite`. No Sony logos, artwork or sounds.
 - Agent C: everything else in gui/
 
 ## ps3mca-cli (Agent A)
-`ps3mca-cli CMD [opts] SRC ...`; SRC/DST is `hw` or an image path. stdout is JSON
+`ps3mca-cli CMD [opts] SRC ...`; SRC/DST is `hw`, `hw@PORT` or an image path. `hw` is the first
+adaptor in USB port order, `hw@PORT` the one on that port ("BUS-PORT.PORT...", as Linux names it,
+e.g. hw@3-1.2; see `adaptors`). Wherever `hw` appears below, `hw@PORT` may be given. copy and verify
+take two adaptors only if both are named by their (different) ports. stdout is JSON
 lines, flushed; human text on stderr. Last line is exactly one of
   {"ev":"result", ...}            exit 0
   {"ev":"error","code":C,"msg":M} exit 1
 C: usage no_card removed busy auth ecc io space exists notfound readonly mismatch
-   badfs unsupported cancelled confirm
+   badfs unsupported cancelled confirm not_ready (the adaptor answers but has no card
+   ready, or stopped answering: a MemCard PRO2 in adaptor mode without a PS2 card)
 Progress: {"ev":"progress","phase":P,"done":N,"total":T,"cancellable":bool}, max ~10/s.
 SIGTERM/SIGINT cancels when cancellable (partial output files removed, card
 untouched); while flash is being written it is deferred until a consistent point.
@@ -52,9 +56,29 @@ untouched); while flash is being written it is deferred until a consistent point
   convert IN OUT --format ps2|raw
   create OUT --size MB --format ps2|raw        8 16 32 64 128; OUT must not exist
   format DST          native quick format: keep superblock/geometry, rewrite FAT and root
-  watch               hw only, long-running: sends only AA40 and reads interrupt 0x83;
-                      {"ev":"card","present":bool,"type":0|1|2} at start and on change,
-                      {"ev":"adaptor","present":bool}; exits cleanly on SIGTERM
+  watch               hw only, long-running: sends only AA40 and reads interrupt 0x83 (and,
+                      when the adaptor answers 55 AF, one AA52 read of page 0 to wake an
+                      emulator acting as the adaptor; see docs/CARD_KINDS.md);
+                      {"ev":"card","present":bool,"type":0|1|2|3} at start and on change
+                      (3: the adaptor has no card ready, present false),
+                      {"ev":"adaptor","present":bool}; exits cleanly on SIGTERM.
+                      Watches every adaptor, each from its own thread; every card and adaptor
+                      event carries "port" ({"ev":"adaptor","present":false} without one: no
+                      adaptor at all). {"ev":"adaptor","present":true,"busy":true,"port":P}: in use
+                      by another program (retried, the others go on). {"ev":"adaptors","ports":[..]}
+                      first and on every change: all adaptors plugged in, skipped ones too; one
+                      not listed is gone, also if it went while nothing watched; with
+                      "kinds":[..] in the same order: sony, emulator (a MemCard PRO2 acting
+                      as the adaptor) or unknown.
+                      --skip P1,P2: leave those ports alone (an idle MemCard PRO2).
+  adaptors            the adaptors plugged in, claiming none: result adaptors[] of {port, name, kind}
+                      (kind from one standard string request each, see docs/CARD_KINDS.md)
+  ls SRC --info       ls, and under "info" what `info` gives, in one call (one login, one look);
+                      entries null if the filesystem cannot be read (a plain `ls` says why)
+  icons SRC OUTDIR [--only FILE]   per save folder (or those listed in FILE, one per line):
+                      icon.sys and the icon it names, written to OUTDIR as N.sys and N.ico;
+                      result icons[] of {folder, sys_path, sys_file, icon_path, icon_file}
+                      (the last four only for what was there)
 
 Options: --keys PATH. Every command that writes to `hw` REQUIRES --confirm-id ID equal
 to the live card_id, checked after opening and before any write, else code confirm.

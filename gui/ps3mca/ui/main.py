@@ -423,6 +423,15 @@ class MainWindow(QMainWindow):
                 return ("card", "No memory card", "Insert a PlayStation 2 memory card into the adaptor. "
                         "It is only read until you decide otherwise.",
                         [("Open image", "folder", "secondary", go("open"))])
+            if d.presence == "not_ready" and d.pro2_waiting:
+                return ("card", "No card ready", "The MemCard PRO2 is plugged in as the adaptor, but has no PS2 card "
+                        "ready. Choose one on it, or with Manage. This window continues by itself once it is ready.",
+                        [("Manage", "card", "primary", go("mcp2")), ("Open image", "folder", "secondary", go("open"))],
+                        T.warn)
+            if d.presence == "not_ready":
+                return ("card", "No card ready", "The adaptor answers, but has no card ready. On a MemCard PRO2 "
+                        "in adaptor mode, choose a PS2 card on it. This window continues by itself once it is "
+                        "ready.", [("Open image", "folder", "secondary", go("open"))], T.warn)
             if d.presence == "resting":
                 return ("card", "Let the card finish", "It was just written to and may be syncing to the cloud. Nothing is sent to "
                         "it now. Wait until its screen shows that it is idle, then read it again.",
@@ -526,16 +535,17 @@ class MainWindow(QMainWindow):
         if seq != self._pro2_seq or self._closing:
             return                      # a newer switch replaced this one
         st = self.studio
-        if st.busy or st.hw.busy:
+        hw = st.pro2_dev()
+        if st.busy or hw.busy:
             if tries < 15:
                 QTimer.singleShot(1000, lambda: self._pro2_reread(seq, tries + 1))
             return
-        if st.hw.mount:
+        if hw.mount:
             return
         if st.resting:
             return st.end_rest()        # ends the pause after a write and reads the card
         st.rescan()
-        st.load(st.hw, user=True)
+        st.load(hw, user=True)
 
     def refresh(self):
         d = self.dev
@@ -735,7 +745,7 @@ class MainWindow(QMainWindow):
     # -- whole-card actions ---------------------------------------------------------------
     def restore_wizard(self):
         d = self.dev
-        hw = self.studio.hw
+        hw = self.studio.adaptor_dev()
         if d and not d.is_hw:
             return self.overlay.present(RestoreWizard(self, d, hw if not writable_reason(hw) else None))
         self.overlay.present(RestoreWizard(self, None, d if d and not writable_reason(d) else None))

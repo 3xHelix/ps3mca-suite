@@ -74,7 +74,7 @@ class HW:
         a = (*a, "--verify-card") if vc and "--verify-card" not in a else a   # the pull/cancel points assume it
         e = {"FAKE_STATE": "ps1", "FAKE_CARD": s.img, "FAKE_STATS": s.st, **{"FAKE_" + k.upper(): str(v) for k, v in f.items()}}
         r = T(*a, *(["--confirm-id", confirm] if confirm is not None else []), env=e)
-        o, rds, ill = map(int, rd(s.st).split()); ok("no illegal command", ill == 0, a); return r, o, rds
+        o, rds, ill, _ = map(int, rd(s.st).split()); ok("no illegal command", ill == 0, a); return r, o, rds
 def cmds(h):
     new, big = mcs("BASLUS-99999NEW", 2, 9), mcs("BASLUS-00594METAL", 2, 8); other = img([("BASLUS-11111O", 4, 5)])
     src = img([("BASLUS-22222C", 1, 6)])

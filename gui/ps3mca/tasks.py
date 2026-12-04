@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, Signal
 CODES = {
     "usage": "The tool rejected the request.",
     "no_card": "No card is inserted.",
+    "not_ready": "The adaptor has no card ready.",
     "removed": "The card was removed.",
     "busy": "The card or file is in use by something else.",
     "auth": "The card did not accept the MagicGate login.",

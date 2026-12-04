@@ -11,6 +11,7 @@ import time
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import ident, tool
+from .guard import is_hw_name
 from .model import CardInfo, parse_entries
 from .tasks import FnTask, Outcome, Task, TaskError, failure
 from .util import clean
@@ -201,6 +202,12 @@ class Operation(QObject):
 
 # --- building blocks (sub-generators) ----------------------------------------
 
+def arg_of(st, key):
+    """What the tool is given for a device: an adaptor by its port once that is known ("hw@1-2")."""
+    dev = st.device(key)
+    return dev.arg if dev is not None else key
+
+
 def read_info(st, src):
     d = yield st.env.task(tool.build("info", src), "Reading card information")
     return CardInfo(d)
@@ -227,12 +234,12 @@ def check_guard(st, g, write=True):
         if not g.card_id:
             raise OpError("confirm", "This card has no readable ID, so writing to it cannot be "
                           "made safe. Nothing was written.")
-        info = yield from read_info(st, "hw")
+        info = yield from read_info(st, g.target)
         if info.card_id != g.card_id:
-            st.card_swapped()
+            st.card_swapped(dev)
             raise OpError("stale", "A different card is in the adaptor now. Nothing was written.")
         if g.saves:
-            d = yield st.env.task(tool.build("ls", "hw"), "Checking the card")
+            d = yield st.env.task(tool.build("ls", g.target), "Checking the card")
             _compare_saves(g, d)
         return info
     if st.env.sig(g.key) != g.file_sig or g.file_sig is None:
@@ -256,7 +263,7 @@ def src_of(dev_or_key):
 def safety(st, g):
     """Cards whose ID says little (PS1, emulators): every write first makes a full, verified backup."""
     dev = st.device(g.key)
-    if g.key != "hw" or g.mount is not None or dev is None or not (dev.ps1 or (dev.info and dev.info.volatile)):
+    if not is_hw_name(g.key) or g.mount is not None or dev is None or not (dev.ps1 or (dev.info and dev.info.volatile)):
         return None
     folder = st.settings.path_of("backup_dir")
     if not st.env.demo:
@@ -271,17 +278,17 @@ def safety(st, g):
 
 def touched(st, g, o=None):
     """Our own write changed the image; follow it so the next step does not abort."""
-    if o is not None and o.ok and g.key == "hw" and isinstance(o.data, dict):
+    if o is not None and o.ok and is_hw_name(g.key) and isinstance(o.data, dict):
         cid = o.data.get("card_id")     # a PS1 card's ID is a fingerprint of its contents
-        dev = st.device("hw")
+        dev = st.device(g.key)
         if dev is not None and (dev.ps1 or (dev.info and dev.info.volatile)) and isinstance(cid, str) and len(cid) == 16:
             g.card_id = cid
-    if g.key != "hw" and g.mount is None:
+    if not is_hw_name(g.key) and g.mount is None:
         g.file_sig = st.env.sig(g.key)
 
 
 def confirm_of(g):
-    return g.card_id if g.key == "hw" else None
+    return g.card_id if is_hw_name(g.key) else None
 
 
 def mount_of(st, g):
@@ -297,7 +304,7 @@ def t_export(st, g, name, out):
     m = mount_of(st, g)
     if m:
         return st.env.mount_backend(m).export(name, out)
-    return st.env.task(tool.build("export", g.key, name, out), f"Exporting {clean(name)}")
+    return st.env.task(tool.build("export", g.target, name, out), f"Exporting {clean(name)}")
 
 
 def t_import(st, g, psu, as_name, overwrite):
@@ -308,9 +315,9 @@ def t_import(st, g, psu, as_name, overwrite):
     # Cards that erase 32 pages at a time: the save's data goes straight into erase blocks nothing
     # uses (only the table and folders through the journal), about 3.7x faster there.
     dev = st.device(g.key)
-    if g.key == "hw" and dev is not None and dev.info and dev.info.pages_per_block == 32:
+    if is_hw_name(g.key) and dev is not None and dev.info and dev.info.pages_per_block == 32:
         opts.append("--fast")
-    return st.env.task(tool.build("import", g.key, psu, confirm_id=confirm_of(g), opts=opts,
+    return st.env.task(tool.build("import", g.target, psu, confirm_id=confirm_of(g), opts=opts,
                                   pre_backup=safety(st, g)),
                        "Importing", writes=True)
 
@@ -319,13 +326,13 @@ def t_rm(st, g, name):
     m = mount_of(st, g)
     if m:
         return st.env.mount_backend(m).rm(name)
-    return st.env.task(tool.build("rm", g.key, name, confirm_id=confirm_of(g), pre_backup=safety(st, g)),
+    return st.env.task(tool.build("rm", g.target, name, confirm_id=confirm_of(g), pre_backup=safety(st, g)),
                        f"Deleting {clean(name)}", writes=True)
 
 
 def t_copy(st, sg, name, dg, as_name, overwrite):
     opts = (["--as", as_name] if as_name else []) + (["--overwrite"] if overwrite else [])
-    return st.env.task(tool.build("copy", sg.key, name, dg.key, confirm_id=confirm_of(dg), opts=opts,
+    return st.env.task(tool.build("copy", sg.target, name, dg.target, confirm_id=confirm_of(dg), opts=opts,
                                   pre_backup=safety(st, dg)),
                        f"Copying {clean(name)}", writes=True)
 
@@ -340,7 +347,7 @@ def _summary(results):
     return {"results": results, "done": done}
 
 
-FATAL = ("removed", "no_card", "confirm", "auth", "crash", "protocol", "stale", "cancelled",
+FATAL = ("removed", "no_card", "not_ready", "confirm", "auth", "crash", "protocol", "stale", "cancelled",
          "refused", "busy", "badfs", "readonly", "io", "ecc")
 
 
@@ -349,13 +356,13 @@ FATAL = ("removed", "no_card", "confirm", "auth", "crash", "protocol", "stale", 
 def make_backup(st, g, out, fmt, verify, title="Backup"):
     def body(op):
         op.say("Checking the source")
-        yield from check_guard(st, g, write=False) if not (g.key == "hw" and not g.card_id) else ()
+        yield from check_guard(st, g, write=False) if not (is_hw_name(g.key) and not g.card_id) else ()
         if st.env.exists(out):
             raise OpError("exists", "The output file already exists.")
         op.say("Reading the card")
         dev = st.device(g.key)
         real = "raw" if dev is not None and dev.ps1 else fmt
-        d = yield st.env.task(tool.build("backup", g.key, out, opts=["--format", real] +
+        d = yield st.env.task(tool.build("backup", g.target, out, opts=["--format", real] +
                                          ([] if verify else ["--no-verify"])), "Backup")
         return {**d, "path": out, "verified": verify}
     return Operation(f"{title}: {g.label}", "backup", body, [g.key])
@@ -367,17 +374,17 @@ def make_restore(st, img_g, dst, pre_backup, whole=False):
         op.say("Checking the card and the image")
         if st.env.sig(img_g.key) != img_g.file_sig:
             raise OpError("stale", "The image file changed after you confirmed. Nothing was written.")
-        src = yield from read_info(st, img_g.key)
+        src = yield from read_info(st, img_g.target)
         info = yield from check_guard(st, dst)
         if info is None:
-            info = yield from read_info(st, dst.key)
+            info = yield from read_info(st, dst.target)
         if (src.total_bytes != info.total_bytes) if whole else (src.geometry != info.geometry):
             raise OpError("mismatch", "The image and the card have different sizes or layouts. "
                           "Nothing was written.")
         if dst.mount is not None:
             raise OpError("busy", "The card is mounted. Unmount it first.")
         op.say("Safety backup, then restore")
-        d = yield st.env.task(tool.build("restore", img_g.key, dst.key, confirm_id=confirm_of(dst),
+        d = yield st.env.task(tool.build("restore", img_g.target, dst.target, confirm_id=confirm_of(dst),
                                          pre_backup=pre_backup, opts=("--whole",) if whole else ()),
                               "Restore", writes=True)
         return {**d, "pre_backup": pre_backup}
@@ -391,8 +398,9 @@ def make_clone_cards(st, g, temp, pre_backup_for):
         op.say("Checking the source card")
         yield from check_guard(st, g, write=False)
         op.say("Reading the source card")
-        yield st.env.task(tool.build("backup", "hw", temp, opts=["--format", "raw" if st.hw.ps1 else "ps2"]), "Backup")
-        again = yield from read_info(st, "hw")
+        src = st.device(g.key)
+        yield st.env.task(tool.build("backup", g.target, temp, opts=["--format", "raw" if src and src.ps1 else "ps2"]), "Backup")
+        again = yield from read_info(st, g.target)
         if again.card_id != g.card_id:
             raise OpError("stale", "The card was swapped while it was being read.")
         error = ""
@@ -402,9 +410,9 @@ def make_clone_cards(st, g, temp, pre_backup_for):
             answer = yield Prompt("swap", source_id=g.card_id, error=error)
             st.arbiter.hold(op)
             op.say("Reading the target card")
-            o = yield Try(st.env.task(tool.build("info", "hw"), "Reading the target card"))
+            o = yield Try(st.env.task(tool.build("info", g.target), "Reading the target card"))
             if not o.ok:
-                if o.code in ("no_card", "removed", "auth", "badfs"):
+                if o.code in ("no_card", "not_ready", "removed", "auth", "badfs"):
                     error = o.text
                     continue
                 raise OpError(o.code, o.msg)
@@ -426,20 +434,20 @@ def make_clone_cards(st, g, temp, pre_backup_for):
                 error = ""
                 continue
             break
-        check = yield from read_info(st, "hw")
+        check = yield from read_info(st, g.target)
         if check.card_id != target.card_id:
             raise OpError("stale", "The card was swapped after you confirmed. Nothing was written.")
         op.say("Writing the target card")
         pre = pre_backup_for(target.card_id)
-        d = yield st.env.task(tool.build("restore", temp, "hw", confirm_id=target.card_id,
+        d = yield st.env.task(tool.build("restore", temp, g.target, confirm_id=target.card_id,
                                          pre_backup=pre), "Restore", writes=True)
         return {**d, "target_id": target.card_id, "pre_backup": pre, "temp": temp}
-    return Operation(f"Clone {g.label} to another card", "clone", body, ["hw"], writes=True)
+    return Operation(f"Clone {g.label} to another card", "clone", body, [g.key], writes=True)
 
 
 def make_format(st, g, pre_backup, rebuild=False, verify=True):
     def body(op):
-        if pre_backup or g.key != "hw":
+        if pre_backup or not is_hw_name(g.key):
             op.say("Checking the card")
             yield from check_guard(st, g)
         else:       # straight to it: the helper compares the card ID itself before writing
@@ -449,7 +457,7 @@ def make_format(st, g, pre_backup, rebuild=False, verify=True):
         if g.mount is not None:
             raise OpError("busy", "The card is mounted. Unmount it first.")
         op.say("Safety backup, then format" if pre_backup else "Formatting")
-        d = yield st.env.task(tool.build("format", g.key, confirm_id=confirm_of(g),
+        d = yield st.env.task(tool.build("format", g.target, confirm_id=confirm_of(g),
                                          pre_backup=pre_backup,
                                          opts=(["--rebuild"] if rebuild else []) + ([] if pre_backup else ["--no-pre-backup"]) +
                                          (["--no-verify"] if pre_backup and not verify else [])),
@@ -472,14 +480,14 @@ def make_convert(st, src, out, fmt):
     def body(op):
         if st.env.exists(out):
             raise OpError("exists", "That file already exists.")
-        d = yield st.env.task(tool.build("convert", src, out, opts=["--format", fmt]), "Converting")
+        d = yield st.env.task(tool.build("convert", arg_of(st, src), out, opts=["--format", fmt]), "Converting")
         return {**d, "path": out}
     return Operation("Convert image", "convert", body, [src])
 
 
 def make_check(st, key, label):
     def body(op):
-        d = yield st.env.task(tool.build("check", key), "Checking")
+        d = yield st.env.task(tool.build("check", arg_of(st, key)), "Checking")
         errs = d.get("errors")
         errs = [clean(e, 200) for e in errs[:50]] if isinstance(errs, list) else ["unreadable result"]
         num = {k: d.get(k) if isinstance(d.get(k), int) else 0
@@ -507,7 +515,7 @@ def make_speed(st, g, write):
     def body(op):
         op.say("Checking the card")
         yield from check_guard(st, g, write=write)
-        d = yield st.env.task(tool.build("speed", "hw", confirm_id=confirm_of(g) if write else None,
+        d = yield st.env.task(tool.build("speed", g.target, confirm_id=confirm_of(g) if write else None,
                                          opts=("--write",) if write else ()), "Measuring", writes=write)
         return {"usb_mbps": _num(d.get("usb_mbps"), 1e5), "hubs": _num(d.get("hubs"), 8),
                 "read": _speed_part(d.get("read")), "write": _speed_part(d.get("write")),
@@ -540,7 +548,7 @@ def make_read_settings(st, g, paths):
         for i, p in enumerate(paths):
             op.say(f"Reading {p}")
             tmp = st.temp_path(f"settings-{i}")
-            o = yield Try(st.env.task(tool.build("cat", g.key, p, tmp), "Reading"))
+            o = yield Try(st.env.task(tool.build("cat", g.target, p, tmp), "Reading"))
             try:
                 if o.ok:
                     out[p] = _slurp(st, tmp)
@@ -568,7 +576,7 @@ def make_write_settings(st, g, writes):
             tmp = st.temp_path(f"put-{i}")
             _spill(st, tmp, data)
             expect = hashlib.sha256(old).hexdigest() if old is not None else "none"
-            o = yield Try(st.env.task(tool.build("put", g.key, path, tmp, confirm_id=confirm_of(g),
+            o = yield Try(st.env.task(tool.build("put", g.target, path, tmp, confirm_id=confirm_of(g),
                                                  pre_backup=pre,
                                                  opts=(("--overwrite",) if old is not None else ()) +
                                                  ("--expect-sha", expect)), "Writing", writes=True))
@@ -584,7 +592,7 @@ def make_write_settings(st, g, writes):
 
 def make_verify(st, a, b):
     def body(op):
-        d = yield st.env.task(tool.build("verify", a, b), "Comparing")
+        d = yield st.env.task(tool.build("verify", arg_of(st, a), arg_of(st, b)), "Comparing")
         diff = d.get("blocks_differ")
         return {"equal": d.get("equal") is True, "differ": len(diff) if isinstance(diff, list) else 0}
     return Operation("Compare", "verify", body, [a, b])
@@ -618,7 +626,7 @@ def make_fmcb(st, g, pkg, pre_backup, verify=True):
         info = yield from check_guard(st, g)
         if info is None or info.maker != "sony" or info.readonly or info.volatile:
             raise OpError("unsupported", "FreeMcBoot is only installed on cards that answer like a Sony card.")
-        d = yield st.env.task(tool.build("ls", "hw"), "Reading the card")
+        d = yield st.env.task(tool.build("ls", g.target), "Reading the card")
         have = {s.name.upper() for s in parse_entries(d.get("entries"))[0]}
         clash = [n for n, _m, _f in fmcb.LAYOUT if n.upper() in have]
         if clash:
@@ -628,7 +636,7 @@ def make_fmcb(st, g, pkg, pre_backup, verify=True):
             raise OpError("space", f"{pkg.kb} KB are needed, {info.free_kb} KB are free. Nothing was written.")
         if pre_backup:
             op.say("Safety backup")
-            yield st.env.task(tool.build("backup", "hw", pre_backup, opts=["--format", "ps2"] +
+            yield st.env.task(tool.build("backup", g.target, pre_backup, opts=["--format", "ps2"] +
                                          ([] if verify else ["--no-verify"])), "Backup")
         m, temp, signed = _ident.psu(), [], {}
         try:
@@ -638,7 +646,7 @@ def make_fmcb(st, g, pkg, pre_backup, verify=True):
                 temp += [raw, out]
                 with open(raw, "wb") as f:      # what was checked is what gets signed
                     f.write(pkg.data[src])
-                yield st.env.task(tool.build("sign", "hw", raw, out, confirm_id=confirm_of(g)), "Signing")
+                yield st.env.task(tool.build("sign", g.target, raw, out, confirm_id=confirm_of(g)), "Signing")
                 with open(out, "rb") as f:
                     signed[src] = f.read()
                 if not fmcb.signed_ok(pkg.data[src], signed[src]):
@@ -652,7 +660,7 @@ def make_fmcb(st, g, pkg, pre_backup, verify=True):
                 with open(p, "wb") as f:
                     f.write(m.build(m.Save(name, data, mode, now, now)))
                 # The helper reads every block back as it writes it, and the whole folder at the end.
-                yield st.env.task(tool.build("import", "hw", p, confirm_id=confirm_of(g), opts=["--fast"]),
+                yield st.env.task(tool.build("import", g.target, p, confirm_id=confirm_of(g), opts=["--fast"]),
                                   "Copying", writes=True)
         finally:
             for t in temp:
@@ -670,7 +678,7 @@ def make_undelete(st, g, names):
         results = []
         for i, n in enumerate(names):
             op.say(f"Recovering {clean(n)} ({i + 1} of {len(names)})")
-            o = yield Try(st.env.task(tool.build("undelete", g.key, n, confirm_id=confirm_of(g),
+            o = yield Try(st.env.task(tool.build("undelete", g.target, n, confirm_id=confirm_of(g),
                                                  pre_backup=safety(st, g)), "Recovering", writes=True))
             touched(st, g, o)
             results.append((n, "ok" if o.ok else o.code, o.text))
@@ -684,7 +692,7 @@ def make_export(st, g, outs):
     """outs: [(save name, output path)]"""
     def body(op):
         op.say("Checking the card")
-        if not (g.key == "hw" and not g.mount and not g.card_id):
+        if not (is_hw_name(g.key) and not g.mount and not g.card_id):
             yield from check_guard(st, g, write=False)
         results = []
         for i, (n, out) in enumerate(outs):
@@ -734,7 +742,7 @@ def make_transfer(st, sg, dg, items, move=False):
         if move and not ident.have_psu():
             raise OpError("unsupported", "Moving needs the PSU module to verify the copy.")
         op.say("Checking both sides")
-        if not (sg.key == "hw" and not sg.mount and not sg.card_id and not move):
+        if not (is_hw_name(sg.key) and not sg.mount and not sg.card_id and not move):
             yield from check_guard(st, sg, write=move)
         yield from check_guard(st, dg)
         results = []
@@ -799,17 +807,17 @@ def make_mount(st, g, mountpoint, rw):
             raise OpError("readonly", "PS1 cards can only be mounted read-only. Use this window to change them.")
         if rw:
             op.say("Checking the card")
-            if g.key == "hw" and not g.card_id and dev.info is not None and dev.info.auth == "none":
+            if is_hw_name(g.key) and not g.card_id and dev.info is not None and dev.info.auth == "none":
                 # Cards without MagicGate have no ID; the driver itself refuses a changed session.
                 if dev.generation != g.generation:
                     raise OpError("stale")
-                yield from read_info(st, "hw")
+                yield from read_info(st, g.target)
             else:
                 yield from check_guard(st, g)
         elif dev.generation != g.generation:
             raise OpError("stale")
         op.say("Starting the driver")
-        d = yield st.env.mount_task(g.key, mountpoint, rw)
+        d = yield st.env.mount_task(g.target, mountpoint, rw)
         return d
     return Operation(f"Mount {g.label} {'read-write' if rw else 'read-only'}", "mount", body,
                      [g.key], writes=rw)

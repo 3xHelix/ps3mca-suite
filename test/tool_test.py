@@ -21,7 +21,7 @@ D = tempfile.mkdtemp(prefix="tooltest.")
 os.mkdir(D + "/home")
 open(D + "/home/keys", "w").close()
 CODES = set("usage no_card removed busy auth ecc io space exists notfound readonly mismatch "
-            "badfs unsupported cancelled confirm".split())
+            "badfs unsupported cancelled confirm not_ready".split())
 fails, count = [], 0
 
 def ok(name, cond, info=""):
@@ -51,13 +51,20 @@ class R:
 
 def run(binary, args, env=(), timeout=120, sig_after=None, pre=None):
     args = [str(a) for a in args]
-    assert "hw" not in args, "never run on hardware"
+    assert not any(a == "hw" or a.startswith("hw@") for a in args), "never run on hardware"
     e = {"HOME": D + "/home", "PATH": os.environ["PATH"], "ASAN_OPTIONS": "detect_leaks=0", **dict(env)}
     p = subprocess.Popen([f"{D}/{binary}", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e,
                          stdin=subprocess.DEVNULL, preexec_fn=pre)
     r = R()
     try:
-        so, se = p.communicate(timeout=timeout)
+        if sig_after is not None:       # a watch that nothing else ends
+            try:
+                so, se = p.communicate(timeout=sig_after)
+            except subprocess.TimeoutExpired:
+                p.send_signal(signal.SIGTERM)
+                so, se = p.communicate(timeout=timeout)
+        else:
+            so, se = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         p.kill(); p.communicate()
         ok("no hang: " + " ".join(args), False)
@@ -386,13 +393,13 @@ def t_hostile():
 # ---- simulated hardware -----------------------------------------------
 class HW:
     def __init__(s, img): s.img = tmp(".nand"); wr(s.img, rd(img)); s.stats = s.img + ".st"; s.id = "baf859abe60d2fbf"
-    def run(s, *a, confirm=True, vc=True, **env):
+    def run(s, *a, confirm=True, vc=True, term=None, **env):
         # vc: verify backups by reading the card twice, as these tests were written for (pull/cancel points)
         a = (*a, "--verify-card") if vc and "--verify-card" not in a else a
         if os.path.exists(s.stats): os.unlink(s.stats)
         e = {"FAKE_CARD": s.img, "FAKE_STATS": s.stats, **{"FAKE_" + k.upper(): str(v) for k, v in env.items()}}
-        r = run("fake", [*a, *([] if "--keys" in a else ["--keys", D + "/home/keys"]), *(["--confirm-id", s.id] if confirm is True else ["--confirm-id", confirm] if confirm else [])], env=e.items(), timeout=300)
-        r.ops, r.reads, ill = map(int, rd(s.stats).split()) if os.path.exists(s.stats) else (0, 0, 0)
+        r = run("fake", [*a, *([] if "--keys" in a else ["--keys", D + "/home/keys"]), *(["--confirm-id", s.id] if confirm is True else ["--confirm-id", confirm] if confirm else [])], env=e.items(), timeout=300, sig_after=term)
+        r.ops, r.reads, ill, r.unanswered = map(int, rd(s.stats).split()) if os.path.exists(s.stats) else (0, 0, 0, 0)
         ok("hw protocol legal: " + a[0], ill == 0, r.err[-300:]); return r
     def copy(s): return HW(s.img)
     def drop(s):
@@ -429,8 +436,19 @@ def t_hw_basic():
               ["backup", "fakehw", tmp(), "--format", "raw"], ["verify", "fakehw", _cards["c"]], ["verify", _cards["c"], "fakehw"], ["copy", "fakehw", "OLD", mkimg()]):
         r = h.run(*a, confirm=None); ok("hw read-only " + a[0], r.res and r.ops == 0 and sha(h.img) == h0, r.out[-300:])
     o = tmp(); h.run("backup", "fakehw", o); ok("hw backup keeps spare bytes", sha(o) == h0)
-    for st, code in (("none", "no_card"), ("nocard", "no_card"), ("busy", "busy"), ("noauth", "auth")):
+    for st, code in (("none", "no_card"), ("nocard", "no_card"), ("busy", "busy"), ("noauth", "auth"), ("notready", "not_ready"),
+                     ("mute", "not_ready")):
         r = h.run("info", "fakehw", state=st); ok("hw state " + st, r.code == code, r.out)
+    r = h.run("info", "fakehw", state="notready"); ok("not ready: no card command, only wake-up reads (PS1 check, open)", r.unanswered == 2, r.unanswered)
+    ok("mute: gives up after two unanswered commands", h.run("info", "fakehw", state="mute").unanswered == 2)
+    r = h.run("info", "fakehw", state="pro2", kind="third", confirm=None); i = r.res or {}
+    ok("pro2 as adaptor: woken and read", (i.get("maker"), i.get("mmce"), i.get("volatile"), i.get("readonly")) == ("mmce", "bridge", True, True)
+       and r.ops == 0, r.out[-300:] + r.err[-500:])
+    r = h.run("ls", "fakehw", state="pro2", kind="third", confirm=None); ok("pro2 as adaptor: ls", r.res is not None and r.ops == 0, r.out[-300:])
+    ok("pro2 as adaptor: refuses writes", h.run("rm", "fakehw", "OLD", state="pro2", kind="third").code in ("readonly", "confirm"))
+    o1, o2 = tmp(), tmp(); r1 = h.run("backup", "fakehw", o1, kind="third", confirm=None); r2 = h.run("backup", "fakehw", o2, state="pro2", kind="third", confirm=None)
+    ok("pro2 as adaptor: backup equals one through the Sony adaptor", r1.res and r2.res and sha(o1) == sha(o2) and r2.unanswered <= 2, (r2.out[-300:], r2.unanswered))
+    ok("pro2 as adaptor: backup has the card's spare bytes", sha(o2) == sha(h.img))
     ok("both hw", h.run("copy", "fakehw", "OLD", "fakehw").code == "unsupported" and h.run("verify", "fakehw", "fakehw").code == "unsupported")
     for name, mk in hw_ops().items():
         h = hwcard(); a = mk(h); tr = tmp(); r = h.run(*a, trace=tr); ok("hw " + name, r.res and r.ops > 0, r.out[-300:] + r.err[-300:])
@@ -460,7 +478,12 @@ def t_hw_gates():
             for c in (None, "", "0" * 16, base.id[:15], base.id + "0", base.id.upper()): refused(f"confirm {c!r}", "confirm", *a, confirm=c)
             refused("other card", "confirm", *a, id=1); refused("no login", "auth", *a, state="noauth")
             ok("gates: no pre-backup left", not os.path.exists(base.img + ".pre"))
-            for n in (1, 5, 20): refused("pulled while reading", "removed", *a, pull_read=n)
+            # pulled while reading: at the first reads, and at the 20th or the last read before the first
+            # erase or program, whichever comes first (a pending journal is finished early in a write)
+            dry = base.copy(); rl = tmp(); dry.run(*mk(dry), rlog=rl); seq = rd(rl).decode().split()
+            k = min(20, next((i for i in range(0, len(seq), 2) if seq[i] in ("e", "w")), len(seq)) // 2); dry.drop()
+            if os.path.exists(dry.img + ".pre"): os.unlink(dry.img + ".pre")
+            for n in sorted({1, 5, k} - {0}): refused(f"pulled at read {n}", "removed", *a, pull_read=n)
             ok("gates: partial pre-backup removed", not os.path.exists(base.img + ".pre"))
             if name in ("restore", "format"):
                 refused("without --pre-backup", "usage", *a[:-2]); wr(base.img + ".pre", b"x")
@@ -622,12 +645,108 @@ def t_hw_fail():
         pool(one, blocks[:: max(1, len(blocks) // 12)])
 
 def t_watch():
-    h = hwcard(); h0 = sha(h.img); ev = lambda s, **k: (lambda r: ([(e["ev"], e.get("present"), e.get("type")) for e in r.ev], r))(h.run("watch", confirm=None, events=s, **k))
+    h = hwcard(); h0 = sha(h.img); ev = lambda s, **k: (lambda r: ([(e["ev"], e.get("present"), e.get("type")) for e in r.ev if e["ev"] != "adaptors"], r))(h.run("watch", confirm=None, events=s, **k))
     A1, C2, C0 = ("adaptor", True, None), ("card", True, 2), ("card", False, 0); end = ("result", None, None)
     e, r = ev("300:2,900:3,1500:15"); ok("watch remove/insert", e == [A1, C2, C0, C2, end] and r.rc == 0 and r.ops == 0 and r.reads == 0, e)
-    e, r = ev("200:15", state="nocard"); ok("watch empty", e == [A1, C0, end], e); e, r = ev("200:15", state="ps1"); ok("watch ps1", e == [A1, ("card", True, 1), end], e)
+    e, r = ev("200:15", state="nocard"); ok("watch empty", e == [A1, C0, end], e)
+    e, r = ev("200:15", state="notready"); ok("watch not ready", e == [A1, ("card", False, 3), end], e); e, r = ev("200:15", state="ps1"); ok("watch ps1", e == [A1, ("card", True, 1), end], e)
     e, r = ev("200:9,700:15"); ok("watch unplug", e[:4] == [A1, C2, ("adaptor", False, None), C0] and e[-1] == end, e)
-    ok("watch busy", h.run("watch", confirm=None, state="busy").code == "busy"); ok("watch touched nothing", sha(h.img) == h0)
+    r = h.run("watch", confirm=None, state="busy", term=2.5); e = [(x["ev"], x.get("present"), x.get("type")) for x in r.ev if x["ev"] != "adaptors"]
+    ok("watch busy: said, and kept watching", e == [("adaptor", True, None), C0, end] and r.ev[1].get("busy") is True and r.rc == 0, r.out)
+    ok("watch touched nothing", sha(h.img) == h0)
+
+def t_two_adaptors():
+    """A second adaptor (port 1-2): listed, watched by port, opened by name, copied between."""
+    a, b = hwcard(), hwcard().copy(); a0, b0 = sha(a.img), sha(b.img); ID2 = "731f718d5cbb3691"
+    two = dict(card2=b.img, id2=1, stats2=b.img + ".st")
+    ports = lambda **k: [x["port"] for x in (a.run("adaptors", confirm=None, **k).res or {}).get("adaptors", [])]
+    ok("adaptors: two, in port order", ports(**two) == ["1-1", "1-2"]); ok("adaptors: one", ports() == ["1-1"])
+    ok("adaptors: only the second", ports(state="none", **two) == ["1-2"]); ok("adaptors: none", ports(state="none") == [])
+    r = a.run("adaptors", confirm=None, **two); ok("adaptors: names", [x["name"] for x in r.res["adaptors"]] == ["fakehw@1-1", "fakehw@1-2"], r.out)
+    ok("adaptors opens nothing", r.reads == 0 and r.unanswered == 0 and r.ops == 0)
+    evall = lambda *x, **k: [(e["ev"], e.get("present"), e.get("type"), e.get("port"), e.get("busy")) for e in a.run("watch", *x, confirm=None, **k).ev]
+    ev = lambda *x, **k: [e for e in evall(*x, **k) if e[0] != "adaptors"]
+    r = a.run("watch", confirm=None, events="300:9,1200:15", **two)
+    ok("watch: the list of ports first", [e.get("ports") for e in r.ev if e["ev"] == "adaptors"][:1] == [["1-1", "1-2"]] and r.ev[0]["ev"] == "adaptors", r.out)
+    e = ev(events="1200:15", events2="300:2", state2="nocard", **two)
+    ok("watch two: each by port", {x for x in e if x[3] == "1-1"} == {("adaptor", True, None, "1-1", None), ("card", True, 2, "1-1", None)}
+       and {x for x in e if x[3] == "1-2"} == {("adaptor", True, None, "1-2", None), ("card", False, 0, "1-2", None)} and e[-1][0] == "result", e)
+    e = ev("--skip", "1-1", term=1.5, **two); ok("watch --skip", {x[3] for x in e[:-1]} == {"1-2"} and len(e) == 3, e)
+    e = evall("--skip", "1-1,1-2", term=1.5, **two)
+    ok("watch --skip all: only the list of ports", e == [("adaptors", None, None, None, None), ("result", None, None, None, None)], e)
+    e = ev(term=2.5, state="busy", **two)
+    ok("watch: one busy, the other watched", ("adaptor", True, None, "1-1", True) in e and ("card", True, 2, "1-2", None) in e
+       and ("adaptor", True, None, "1-2", None) in e, e)
+    e = ev(events="300:9,2600:15", **two)
+    ok("watch: one unplugged, the other unchanged", ("adaptor", False, None, "1-1", None) in e and ("card", False, 0, "1-1", None) in e
+       and not any(x[3] == "1-2" and x[1] is False for x in e), e)
+    e = evall(term=1.5, state="none")
+    ok("watch: no adaptor has no port", e[:3] == [("adaptors", None, None, None, None), ("adaptor", False, None, None, None), ("card", False, 0, None, None)], e)
+    bad("usage", "watch", "--skip", "1-1;x")
+    for name in ("fakehw@", "fakehw@1-1/x", "fakehw@" + "1" * 40, "fakehw@1-1 "):
+        r = a.run("ls", name, confirm=None, **two); ok("bad adaptor name: " + name, r.code == "usage", r.out[-200:])
+    bad("usage", "info", _cards["c"], "--skip", "1-1")
+    r = a.run("ls", "fakehw@1-3", confirm=None, **two); ok("no adaptor on that port", r.code == "no_card" and "1-3" in r.out, r.out)
+    r = a.run("ls", "fakehw@1-2", confirm=None, state="none", **two)
+    st2 = list(map(int, rd(b.img + ".st").split())) if os.path.exists(b.img + ".st") else []
+    ok("the second alone, by name", r.res is not None and st2[1:] and st2[1] > 0 and st2[2:] == [0, 0], (r.out[-300:], st2))
+    names = lambda r: sorted(x["path"] for x in r.res["entries"]) if r.res else r.out
+    ok("first and second are their own cards", names(a.run("ls", "fakehw@1-1", confirm=None, **two)) == names(a.run("ls", "fakehw", confirm=None)), "")
+    i1 = a.run("info", "fakehw@1-2", confirm=None, **two).res or {}; ok("second card's ID", i1.get("card_id") == ID2, i1)
+    for args, why in ((("copy", "fakehw", "OLD", "fakehw@1-2"), "unnamed"), (("copy", "fakehw@1-1", "OLD", "fakehw@1-1"), "same"),
+                      (("verify", "fakehw@1-2", "fakehw@1-2"), "same verify")):
+        r = a.run(*args, confirm=ID2, **two); ok("one adaptor as both refused: " + why, r.code == "unsupported", r.out[-200:])
+    ok("refusals touched nothing", sha(a.img) == a0 and sha(b.img) == b0)
+    r = a.run("verify", "fakehw@1-1", "fakehw@1-2", confirm=None, **two); ok("verify between adaptors", r.res and r.res.get("equal") is True, r.out[-300:])
+    r = a.run("copy", "fakehw@1-1", "KEEP", "fakehw@1-2", "--as", "MOVED", confirm=ID2, **two)
+    ok("copy between adaptors", r.res is not None, r.out[-300:]); ok("source untouched", sha(a.img) == a0)
+    f, e, _ = fsck(b.img); ok("copied onto the second card", not e and {k.replace("/KEEP/", "/MOVED/"): v for k, v in want(b"KEEP", FILES[:4]).items()}.items() <= f.items(), e)
+    r = a.run("copy", "fakehw@1-1", "KEEP", "fakehw@1-2", "--as", "MOVED2", confirm=True, **two)
+    ok("the second card's ID is checked, not the first's", r.code == "confirm", r.out[-200:])
+    o = tmp(); r = a.run("backup", "fakehw@1-2", o, confirm=None, **two); ok("backup of the second", r.res and rd(o) == rd(b.img), r.out[-200:])
+    a.drop(); b.drop()
+
+def t_ls_info():
+    """ls --info: what info and ls give, in one call."""
+    def same(name, src, run=lambda *a: T(*a)):
+        a, i, l = run("ls", src, "--info").res or {}, run("info", src).res or {}, run("ls", src).res or {}
+        inf = dict(a.get("info") or {}); inf.pop("ev", None); i.pop("ev", None)
+        ok("ls --info = info + ls: " + name, inf == i and inf and a.get("entries") == l.get("entries") and a.get("damaged") == l.get("damaged"), (inf, i))
+    img = mkimg(); good("import", img, mkpsu())
+    same("ps2 image", img)
+    p1 = tmp(".mcr"); good("create", p1, "--size", "ps1"); same("ps1 image", p1)
+    h = hwcard(); same("hw", "fakehw", lambda *a: h.run(*a, confirm=None)); h.drop()
+    blank = tmp(".ps2"); wr(blank, b"\xff" * (16384 * 528))
+    r = good("ls", blank, "--info"); ok("ls --info, unformatted: info, no entries", r.get("entries") is None and r["info"]["fault"] == "unformatted", r)
+    bad("usage", "info", img, "--info")
+
+def t_icons():
+    """icons: icon.sys and the icon it names, per save, as `cat` would give them."""
+    sysb = bytearray(blob(964, 11)); sysb[260:324] = b"View.ICO".ljust(64, b"\0")
+    named = [(b"icon.sys", bytes(sysb)), (b"view.ico", blob(49082, 4)), (b"x", b"1")]
+    img = mkimg()
+    for n, files in ((b"ONE", named), (b"TWO", named), (b"NOSYS", [(b"x", b"1")]),
+                     (b"BADNAME", [(b"icon.sys", bytes(sysb[:260]) + b"../x".ljust(64, b"\0") + bytes(sysb[324:]))]),
+                     (b"SHORT", [(b"icon.sys", b"PS2D" + bytes(100))])):
+        good("import", img, mkpsu(n, files))
+    out = tmp(); os.mkdir(out); r = good("icons", img, out)
+    by = {e["folder"]: e for e in r.get("icons", [])}
+    ok("icons: every folder", set(by) == {"ONE", "TWO", "NOSYS", "BADNAME", "SHORT"}, by)
+    ok("icons: icon.sys and the icon it names, any case", by["ONE"].get("sys_path") == "ONE/icon.sys" and by["ONE"].get("icon_path") == "ONE/view.ico", by["ONE"])
+    for f in ("ONE", "TWO"):
+        c1, c2 = tmp(), tmp(); good("cat", img, f + "/icon.sys", c1); good("cat", img, f + "/view.ico", c2)
+        ok("icons equal cat: " + f, rd(by[f]["sys_file"]) == rd(c1) and rd(by[f]["icon_file"]) == rd(c2))
+    ok("icons: none, a bad name, a short icon.sys", "sys_file" not in by["NOSYS"] and "icon_file" not in by["BADNAME"]
+       and "icon_file" not in by["SHORT"] and "sys_file" in by["SHORT"], by)
+    only = tmp(); wr(only, b"TWO\nNOPE\nON\n"); out2 = tmp(); os.mkdir(out2)
+    r = good("icons", img, out2, "--only", only); ok("icons --only", [e["folder"] for e in r["icons"]] == ["TWO"], r)
+    bad("notfound", "icons", img, tmp()); bad("notfound", "icons", img, out2, "--only", tmp()); bad("usage", "ls", img, "--only", only)
+    h0 = sha(img); ok("icons wrote nothing to the card", sha(img) == h0)
+    # the simulated adaptor: the same, in one login
+    h = hwcard(); out3 = tmp(); os.mkdir(out3); r = h.run("icons", "fakehw", out3, confirm=None)
+    c = tmp(); good("cat", _cards["c"], "OLD/icon.sys", c)
+    e = {x["folder"]: x for x in (r.res or {}).get("icons", [])}
+    ok("icons on hw", r.res and rd(e["OLD"]["sys_file"]) == rd(c) and r.ops == 0, r.out[-300:]); h.drop()
 
 def wtmp(b):
     p = tmp(); wr(p, b); return p

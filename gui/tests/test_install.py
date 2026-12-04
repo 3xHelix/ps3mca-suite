@@ -254,27 +254,30 @@ class Emulator(Base):
 
 
     def test_is_not_polled_until_it_is_gone(self):
+        # Known by its USB port, it is left out of the watch (--skip), which goes on for other adaptors.
         a = self.studio.arbiter
-        self.until(lambda: a.watch is None and not a.active)
+        skipped = lambda: a.watch is not None and a.watch.args[:3] == ["watch", "--skip", "1-1"] and not a.active
+        self.until(skipped)
         self.spin(1200)
-        self.assertEqual((a.watch, a.active, a.queue, a.watch_wanted), (None, None, [], False))
+        self.assertTrue(skipped())
+        self.assertEqual((a.queue, a.watch_wanted, a.skip), ([], True, ("1-1",)))
         self.assertTrue(self.studio.quiet)
         self.studio.rescan()
         self.spin(200)
-        self.assertIsNone(a.watch)
+        self.assertTrue(skipped())
         os.environ["FAKE_KIND"] = ""        # a Sony card now; noticed on Refresh
         self.select(self.hw)
         self.win.a["refresh"].trigger()
         self.until(lambda: self.hw.content == "ready" and self.hw.info.maker == "sony")
-        self.until(lambda: a.watch is not None)
+        self.until(lambda: a.watch is not None and a.watch.args == ["watch"])
         self.assertFalse(self.studio.quiet)
         os.environ["FAKE_KIND"] = "mmce"
         self.win.a["refresh"].trigger()
-        self.until(lambda: self.hw.info and self.hw.info.maker == "mmce" and a.watch is None)
+        self.until(lambda: self.hw.info and self.hw.info.maker == "mmce" and skipped())
         os.environ["FAKE_STATE"] = "nocard"
         self.addCleanup(os.environ.pop, "FAKE_STATE", None)
         self.win.a["refresh"].trigger()
-        self.until(lambda: self.hw.presence == "empty" and a.watch is not None)
+        self.until(lambda: self.hw.presence == "empty" and a.watch is not None and a.watch.args == ["watch"])
 
     def test_blank_card_warning(self):
         self.hw.saves = []

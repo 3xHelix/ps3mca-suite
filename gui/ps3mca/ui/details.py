@@ -40,12 +40,12 @@ class Hero(QWidget):
         cr = QRectF(r.x() + 34, r.y() + 24, 92, 124)
         kind, label = d.badge
         col = T.warn if kind == "rw" else T.err if kind == "error" else T.accent
-        if d.is_hw and not d.usable:
+        if d.is_pro2:
+            paint_pro2(p, QRectF(cr.x() + 3, cr.y(), 86, 124), col, label=True)
+        elif d.is_hw and not d.usable:
             p.setPen(QPen(T.c(T.text3, 130), 1.4, Qt.PenStyle.DashLine))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawPath(card_path(cr))
-        elif d.is_pro2:
-            paint_pro2(p, QRectF(cr.x() + 3, cr.y(), 86, 124), col, label=True)
         else:
             paint_card(p, cr, col, image=not d.is_hw,
                        label="128K" if d.ps1 else str(d.info.nominal_mb) if d.info and d.info.nominal_mb else None)

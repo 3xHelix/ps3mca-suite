@@ -282,7 +282,7 @@ class MemCardSheet(Sheet):
             return f"The device said it is busy. Please leave it alone for another {left} s."
         if st.resting:
             return "The device was just written to. Read the card again in the main window once its screen is idle."
-        if st.hw.mount:
+        if any(d.mount for d in st.hw_devices):
             return "Unmount the card in the adaptor first: it may be this device."
         if st.busy:
             return "Another operation is running. Wait until it has finished."

@@ -230,9 +230,45 @@ static struct {
     const char *expect;             /* put: sha256 of the file it replaces, or "none" */
     int whole;                      /* restore: replace the whole card, also when its layout differs */
     int formatting;                 /* the command is `format` */
+    const char *skip;               /* watch: ports to leave alone */
+    const char *only;               /* icons: file listing the folders wanted, one per line */
+    int info;                       /* ls: the card's info too, under "info" */
 } opt;
 
-static int is_hw(const char *s) { return strcmp(s, HW_SRC) == 0; }
+/* "hw" is the first adaptor in USB port order, "hw@PORT" the one on that port (see `adaptors`). */
+static int is_hw(const char *s)
+{
+    size_t n = strlen(HW_SRC);
+    return strncmp(s, HW_SRC, n) == 0 && (s[n] == '\0' || s[n] == '@');
+}
+
+/* The port part of "hw@PORT", or NULL for "hw". */
+static const char *hw_port(const char *s)
+{
+    const char *p = strchr(s, '@');
+    if (!p)
+        return NULL;
+    p++;
+    if (!*p || strlen(p) >= PS3MCA_PORT_LEN || strspn(p, "0123456789-.") != strlen(p))
+        die("usage", "%s: an adaptor is hw or hw@PORT, with PORT as `adaptors` lists it", s);
+    return p;
+}
+
+/* Point the backend at the adaptor named. Returns is_hw(s). */
+static int use_hw(const char *s)
+{
+    if (!is_hw(s))
+        return 0;
+    ps3mca_port = hw_port(s);
+    return 1;
+}
+
+/* Whether two names are certainly different adaptors: only if both name their port. */
+static int other_adaptor(const char *a, const char *b)
+{
+    const char *x = hw_port(a), *y = hw_port(b);
+    return x && y && strcmp(x, y) != 0;
+}
 
 static const char *key_file(void)
 {
@@ -410,8 +446,14 @@ static mc_backend_t *guard(mc_backend_t *in)
 
 static _Noreturn void die_open_hw(void)
 {
+    cancel_point();
     switch (ps3mca_open_error) {
-    case ENODEV:      die("no_card", "the adaptor was not found, or access to it was denied");
+    case EAGAIN:      die("not_ready", "the adaptor has no card ready (on a MemCard PRO2 in "
+                          "adaptor mode, select a PS2 card on it first)");
+    case ETIMEDOUT:   die("not_ready", "the adaptor stopped answering; unplug it and plug it in again");
+    case ENODEV:      if (ps3mca_port)
+                          die("no_card", "no adaptor was found on USB port %s, or access to it was denied", ps3mca_port);
+                      die("no_card", "the adaptor was not found, or access to it was denied");
     case ENOMEDIUM:   die("no_card", "no card is inserted");
     case EMEDIUMTYPE: die("unsupported", "this is a PS1 card");
     case EBUSY:       die("busy", "the adaptor is in use by another program");
@@ -432,7 +474,7 @@ static mc_backend_t *open_card(const char *path, int writable)
     mc_backend_t *in;
 
     cancel_point();
-    if (is_hw(path)) {
+    if (use_hw(path)) {
         const char *k = key_file();
         if (opt.keys && access(opt.keys, R_OK) != 0)
             die("auth", "the key file cannot be read");
@@ -473,7 +515,10 @@ static mc_backend_t *open_card(const char *path, int writable)
         refuse_readonly(b);
     if (writable && G(b)->d.is_volatile && G(b)->d.hw && !opt.pre_backup && !opt.no_pre)
         die("usage", "writing to this kind of card needs --pre-backup");
-    volatile_id(b);
+    /* An emulated card's ID takes about 100 page reads (0.35 s on a MemCard PRO2): worked out only
+     * where it is used (info_into, confirm, close_card after a write). Never the device's own. */
+    if (G(b)->d.is_volatile && G(b)->d.hw)
+        G(b)->d.card_id[0] = 0;
     return b;
 }
 
@@ -2048,20 +2093,31 @@ static void cmd_version(char **a)
     fputs(",\"name\":\"ps3mca-cli\",\"version\":\"" VERSION "\",\"contract\":1", J);
 }
 
+/* A folder's entries, as far as readable; never dies (info reports damage from G(b)->err). */
+static int list_soft(const ps2fs_node_t *d, list_t *l)
+{
+    memset(l, 0, sizeof(*l));
+    int r = ps2fs_readdir(d, list_cb, l);
+    return l->full ? -EIO : r;
+}
+
 static int has_fmcb(mc_backend_t *b)
 {
     ps2fs_node_t r;
     list_t l, f;
     int found = 0;
 
-    if (ps2fs_lookup("/", &r) || list_dir(b, &r, &l))
+    (void)b;
+    if (ps2fs_lookup("/", &r) || list_soft(&r, &l)) {
+        free(l.v);
         return 0;
+    }
     for (uint32_t i = 0; i < l.n && !found; i++) {
         char n[33] = {0};
         memcpy(n, l.v[i].de.name, 32);
         if (!l.v[i].is_dir || n[0] != 'B' || !n[1] || strcmp(n + 2, "EXEC-SYSTEM") != 0)
             continue;
-        if (list_dir(b, &l.v[i], &f) == 0)
+        if (list_soft(&l.v[i], &f) == 0)
             for (uint32_t j = 0; j < f.n; j++) {
                 char m[33] = {0};
                 memcpy(m, f.v[j].de.name, 32);
@@ -2316,10 +2372,12 @@ static void cmd_speed(char **a)
     fputc('}', J);
 }
 
-static void cmd_info(char **a)
+/* The card's description, into the result. 1 if its filesystem could be read; what was read is
+ * kept for a mount that follows (ls --info). */
+static int info_into(mc_backend_t *b, const char *path)
 {
-    mc_backend_t *b = open_card(a[0], 0);
     const mc_desc_t *d = &G(b)->d;
+    volatile_id(b);
     uint32_t pages = mc_page_count(b), total = 0, avail = 0, v1 = NONE, v2 = NONE, t;
     uint8_t p[MC_PAGE_SIZE], m[MC_PAGE_SIZE];
     ps2fs_superblock_t s;
@@ -2365,14 +2423,17 @@ static void cmd_info(char **a)
             fs = fmcb = 0;
         else if (G(b)->err || cancelled() || g_gone(b->ctx))
             die_io(b, -EIO, "reading the filesystem");
-        ps2fs_unmount();
+        if (fs)
+            ps2fs_unmount_keep();
+        else
+            ps2fs_unmount();
         if (!fs)
             fault = "filesystem";
     } else if (!*fault) {
         fault = "unformatted";
     }
     fprintf(J, ",\"kind\":\"%s\",\"path\":", d->hw ? "hw" : "image");
-    js(J, a[0]);
+    js(J, path);
     fprintf(J, ",\"format\":\"%s\",\"total_bytes\":%llu,\"pages\":%u,\"formatted\":%s",
             d->ecc ? "ps2" : "raw",
             (unsigned long long)pages * MC_PAGE_SIZE, pages, fmt ? "true" : "false");
@@ -2429,6 +2490,13 @@ static void cmd_info(char **a)
         js(J, key);
     else
         fputs("null", J);
+    return fs;
+}
+
+static void cmd_info(char **a)
+{
+    mc_backend_t *b = open_card(a[0], 0);
+    info_into(b, a[0]);
     close_card(b);
 }
 
@@ -2481,8 +2549,18 @@ static void cmd_ls(char **a)
     ps2fs_node_t r;
     char *s = NULL;
     size_t n = 0;
-    FILE *bad = need(open_memstream(&s, &n));
 
+    if (opt.info) {                 /* one login and one look for what a window shows of a card */
+        fputs(",\"info\":{\"ev\":\"info\"", J);
+        int fs = info_into(b, a[0]);
+        fputc('}', J);
+        if (!fs) {                  /* a plain `ls` says why */
+            fputs(",\"entries\":null,\"damaged\":null", J);
+            close_card(b);
+            return;
+        }
+    }
+    FILE *bad = need(open_memstream(&s, &n));
     mount_ro(b);
     int e = ps2fs_lookup("/", &r);
     if (e)
@@ -2494,6 +2572,136 @@ static void cmd_ls(char **a)
     fprintf(J, "],\"damaged\":[%s]", s);
     free(s);
     free(k.seen);
+    close_card(b);
+}
+
+/* ---- icons: what a save list shows, in one go ------------------------- */
+
+#define ICON_SYS_MAX  65536u
+#define ICON_MAX      (4u << 20)
+
+/* The entry of a folder named so, any case; NULL if none. */
+static const ps2fs_node_t *find_in(const list_t *l, const char *name)
+{
+    for (uint32_t i = 0; i < l->n; i++) {
+        char n[33] = {0};
+        memcpy(n, l->v[i].de.name, 32);
+        if (!l->v[i].is_dir && strcasecmp(n, name) == 0)
+            return &l->v[i];
+    }
+    return NULL;
+}
+
+static void icon_out(const char *dir, uint32_t i, const char *ext, const uint8_t *d, size_t n, char *path, size_t pn)
+{
+    snprintf(path, pn, "%s/%u.%s", dir, i, ext);
+    FILE *f = fopen(path, "wb");
+    if (!f || fwrite(d, 1, n, f) != n || fclose(f) != 0)
+        die("io", "%s: %s", path, strerror(errno));
+}
+
+/* One file of a folder, if it is there and not too large; NULL otherwise. */
+static uint8_t *icon_read(mc_backend_t *b, const ps2fs_node_t *n, uint32_t max, uint64_t *done, uint64_t *total)
+{
+    if (!n || n->de.length == 0 || n->de.length > max)
+        return NULL;
+    uint8_t *buf = need(malloc(n->de.length));
+    *total += n->de.length;         /* known only as it goes */
+    read_file(b, &n->de, buf, done, *total, "read");
+    return buf;
+}
+
+/* icon.sys and the icon it names (the one a list shows) of every save folder, or of those
+ * listed in --only, written to OUTDIR as N.sys and N.ico: one login and one mount for what
+ * would otherwise be two `cat`s per save. A folder without them is listed without files. */
+static void cmd_icons(char **a)
+{
+    const char *dir = a[1];
+    struct stat st;
+    char *want = NULL;
+    size_t wn = 0;
+
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode))
+        die("notfound", "%s is not a folder", dir);
+    if (opt.only) {
+        FILE *f = fopen(opt.only, "rb");
+        if (!f)
+            die("notfound", "%s: %s", opt.only, strerror(errno));
+        want = need(malloc(1u << 20));
+        wn = fread(want, 1, (1u << 20) - 1, f);
+        fclose(f);
+        want[wn] = 0;
+    }
+    mc_backend_t *b = open_card(a[0], 0);
+    ps2fs_node_t r;
+    list_t root, l;
+    uint64_t done = 0, total = 0;
+
+    mount_ro(b);
+    int e = ps2fs_lookup("/", &r);
+    if (e)
+        die_io(b, e, "reading the root directory");
+    if (list_dir(b, &r, &root))
+        die("badfs", "the root folder is damaged");
+    fputs(",\"icons\":[", J);
+    for (uint32_t i = 0, k = 0; i < root.n; i++) {
+        char name[33] = {0};
+        memcpy(name, root.v[i].de.name, 32);
+        if (!root.v[i].is_dir || !plain(name))
+            continue;
+        if (want) {                 /* a whole line equal to the name */
+            int hit = 0;
+            for (char *p = want; p && *p && !hit; p = strchr(p, '\n') ? strchr(p, '\n') + 1 : NULL) {
+                size_t n = strcspn(p, "\r\n");
+                hit = n == strlen(name) && strncmp(p, name, n) == 0;
+            }
+            if (!hit)
+                continue;
+        }
+        cancel_point();
+        if (list_dir(b, &root.v[i], &l)) {
+            free(l.v);
+            continue;               /* damaged: `ls` reports it */
+        }
+        const ps2fs_node_t *sys = find_in(&l, "icon.sys"), *ico = NULL;
+        uint8_t *sd = icon_read(b, sys, ICON_SYS_MAX, &done, &total), *id = NULL;
+        char icon[65] = {0}, out1[4200] = "", out2[4200] = "";
+        if (sd && sys->de.length >= 324) {
+            memcpy(icon, sd + 260, 64);
+            if (*icon && !strchr(icon, '/') && plain(icon))
+                ico = find_in(&l, icon);
+            id = icon_read(b, ico, ICON_MAX, &done, &total);
+        }
+        fputs(k++ ? ",{\"folder\":" : "{\"folder\":", J);
+        js_card(J, name, strlen(name));
+        if (sd) {
+            char n2[33] = {0}, cp[80];
+            memcpy(n2, sys->de.name, 32);
+            icon_out(dir, i, "sys", sd, sys->de.length, out1, sizeof(out1));
+            snprintf(cp, sizeof(cp), "%s/%s", name, n2);
+            fputs(",\"sys_path\":", J);
+            js_card(J, cp, strlen(cp));
+            fputs(",\"sys_file\":", J);
+            js(J, out1);
+        }
+        if (id) {
+            char n2[33] = {0}, cp[80];
+            memcpy(n2, ico->de.name, 32);
+            icon_out(dir, i, "ico", id, ico->de.length, out2, sizeof(out2));
+            snprintf(cp, sizeof(cp), "%s/%s", name, n2);
+            fputs(",\"icon_path\":", J);
+            js_card(J, cp, strlen(cp));
+            fputs(",\"icon_file\":", J);
+            js(J, out2);
+        }
+        fputc('}', J);
+        free(sd);
+        free(id);
+        free(l.v);
+    }
+    fputc(']', J);
+    free(root.v);
+    free(want);
     close_card(b);
 }
 
@@ -2571,8 +2779,8 @@ static void cmd_copy(char **a)
     int replaced;
     const char *dir = folder_arg(a[1]), *name = opt.as ? card_arg(opt.as) : dir;
 
-    if (is_hw(a[0]) && is_hw(a[2]))
-        die("unsupported", "there is only one adaptor; copy through an image");
+    if (is_hw(a[0]) && is_hw(a[2]) && !other_adaptor(a[0], a[2]))
+        die("unsupported", "the same adaptor cannot be both; copy through an image, or name two adaptors as hw@PORT");
     hw_write_options(a[2], 0);
     valid_new_name(name, "the folder name", opt.as ? PS2FS_NAME_MAX : 32);
     mc_backend_t *b = open_card(a[0], 0);
@@ -2722,8 +2930,8 @@ static void cmd_verify(char **a)
     uint32_t t;
     int n = 0;
 
-    if (is_hw(a[0]) && is_hw(a[1]))
-        die("unsupported", "there is only one adaptor; compare with an image");
+    if (is_hw(a[0]) && is_hw(a[1]) && !other_adaptor(a[0], a[1]))
+        die("unsupported", "the same adaptor cannot be both; compare with an image, or name two adaptors as hw@PORT");
     for (int i = 0; i < 2; i++) {
         mc_backend_t *b = open_card(a[i], 0);
         card_load(b, &c[i], i ? "read-b" : "read-a");
@@ -2911,15 +3119,43 @@ static void cmd_sign(char **a)
     free(f);
 }
 
-static void w_adaptor(int on)
+/* Events name the adaptor by its port; one without a port means there is no adaptor at all. */
+static void w_port(const char *port)
 {
-    printf("{\"ev\":\"adaptor\",\"present\":%s}\n", on ? "true" : "false");
+    if (port)
+        printf(",\"port\":\"%s\"", port);       /* digits, '-' and '.' only */
+}
+
+static void w_adaptor(const char *port, int on)
+{
+    printf("{\"ev\":\"adaptor\",\"present\":%s", on ? "true" : "false");
+    if (on == PS3MCA_ADAPTOR_BUSY)
+        fputs(",\"busy\":true", stdout);
+    w_port(port);
+    puts("}");
     fflush(stdout);
 }
 
-static void w_card(int on, int type)
+/* The whole list: an adaptor missing from it is gone, also one unplugged while nothing watched. */
+static const char *const kind_names[] = { "unknown", "sony", "emulator" };
+
+static void w_plugged(char (*ports)[PS3MCA_PORT_LEN], const int *kinds, int n)
 {
-    printf("{\"ev\":\"card\",\"present\":%s,\"type\":%d}\n", on ? "true" : "false", type);
+    fputs("{\"ev\":\"adaptors\",\"ports\":[", stdout);
+    for (int i = 0; i < n; i++)
+        printf("%s\"%s\"", i ? "," : "", ports[i]);
+    fputs("],\"kinds\":[", stdout);
+    for (int i = 0; i < n; i++)
+        printf("%s\"%s\"", i ? "," : "", kind_names[kinds[i] >= 0 && kinds[i] <= 2 ? kinds[i] : 0]);
+    puts("]}");
+    fflush(stdout);
+}
+
+static void w_card(const char *port, int on, int type)
+{
+    printf("{\"ev\":\"card\",\"present\":%s,\"type\":%d", on ? "true" : "false", type);
+    w_port(port);
+    puts("}");
     fflush(stdout);
 }
 
@@ -2946,11 +3182,31 @@ static void cmd_watch(char **a)
 #ifndef _WIN32
     watch_parent = getppid();
 #endif
-    int r = ps3mca_watch(watch_stop, w_adaptor, w_card);
+    if (opt.skip && strspn(opt.skip, "0123456789-.,") != strlen(opt.skip))
+        die("usage", "--skip takes ports as `adaptors` lists them, separated by commas");
+    ps3mca_watch_skip = opt.skip;
+    int r = ps3mca_watch(watch_stop, w_adaptor, w_card, w_plugged);
     if (r == -EBUSY)
         die("busy", "the adaptor is in use by another program");
     if (r)
         die("io", "the adaptor could not be watched");
+}
+
+/* The adaptors plugged in, by port. Opens none of them. */
+static void cmd_adaptors(char **a)
+{
+    char ports[PS3MCA_MAX_ADAPTORS][PS3MCA_PORT_LEN];
+    int kinds[PS3MCA_MAX_ADAPTORS];
+    int n = ps3mca_list(ports, kinds, PS3MCA_MAX_ADAPTORS);
+
+    (void)a;
+    if (n < 0)
+        die("io", "the USB devices could not be listed");
+    fputs(",\"adaptors\":[", J);
+    for (int i = 0; i < n; i++)
+        fprintf(J, "%s{\"port\":\"%s\",\"name\":\"" HW_SRC "@%s\",\"kind\":\"%s\"}", i ? "," : "", ports[i], ports[i],
+                kind_names[kinds[i] >= 0 && kinds[i] <= 2 ? kinds[i] : 0]);
+    fputc(']', J);
 }
 
 #include "tool_ps1.inc"
@@ -2958,7 +3214,7 @@ static void cmd_watch(char **a)
 static const struct { const char *name; int args; void (*fn)(char **); const char *help; } cmds[] = {
     { "version", 0, cmd_version, "" },
     { "info",    1, cmd_info,    "SRC" },
-    { "ls",      1, cmd_ls,      "SRC" },
+    { "ls",      1, cmd_ls,      "SRC [--info]" },
     { "cat",     3, cmd_cat,     "SRC PATH OUT" },
     { "export",  3, cmd_export,  "SRC DIR OUT.psu" },
     { "import",  2, cmd_import,  "DST IN.psu [--as NAME] [--overwrite] [--fast]" },
@@ -2975,7 +3231,9 @@ static const struct { const char *name; int args; void (*fn)(char **); const cha
     { "sign",    3, cmd_sign,    "hw IN OUT --confirm-id ID" },
     { "put",     3, cmd_put,     "DST DIR/NAME IN [--overwrite] [--expect-sha SHA|none]" },
     { "speed",   1, cmd_speed,   "hw [--write --confirm-id ID]" },
-    { "watch",   0, cmd_watch,   "" },
+    { "watch",   0, cmd_watch,   "[--skip PORT,...]" },
+    { "adaptors", 0, cmd_adaptors, "" },
+    { "icons",   2, cmd_icons,   "SRC OUTDIR [--only FILE]" },
 };
 #define NCMDS (sizeof(cmds) / sizeof(cmds[0]))
 
@@ -2990,6 +3248,8 @@ int main(int argc, char **argv)
         { "--no-pre-backup", NULL, &opt.no_pre },
         { "--fast", NULL, &opt.fast },          { "--write", NULL, &opt.write },
         { "--no-readback", NULL, &opt.no_readback }, { "--expect-sha", &opt.expect, NULL }, { "--whole", NULL, &opt.whole }, { "--verify-card", NULL, &opt.verify_card },
+        { "--skip", &opt.skip, NULL },          { "--only", &opt.only, NULL },
+        { "--info", NULL, &opt.info },
     };
     char *args[8];
     int n = 0, plain_only = 0;
@@ -3005,6 +3265,7 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);       /* losing the reader must not stop a write */
     signal(SIGXFSZ, SIG_IGN);
 #endif
+    ps3mca_cancel = cancelled;      /* also while a card is still being opened */
 
     for (int i = 1; i < argc; i++) {
         size_t k = sizeof(opts) / sizeof(opts[0]);
@@ -3049,6 +3310,12 @@ int main(int argc, char **argv)
         die("usage", "--expect-sha is only for put");
     if (opt.write && strcmp(cmds[c].name, "speed") != 0)
         die("usage", "--write is only for speed");
+    if (opt.info && strcmp(cmds[c].name, "ls") != 0)
+        die("usage", "--info is only for ls");
+    if (opt.only && strcmp(cmds[c].name, "icons") != 0)
+        die("usage", "--only is only for icons");
+    if (opt.skip && strcmp(cmds[c].name, "watch") != 0)
+        die("usage", "--skip is only for watch");
     if (opt.fast && strcmp(cmds[c].name, "import") != 0)
         die("usage", "--fast is only for import");
     ps3mca_readback = !opt.no_readback;

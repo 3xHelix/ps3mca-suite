@@ -28,12 +28,13 @@ static uint32_t blocks, maxalloc;
 static uint32_t kb = 1;          /* blocks of 16 pages per erase block of the superblock: 1 or 2 */
 static uint8_t *cache, *base;    /* current contents / contents on the card */
 static uint8_t *loaded;          /* per block: 0, 1 = read, BLANK = see blank() */
+static uint8_t *part;            /* per cluster, read-only mounts: read on its own (its block not loaded) */
 #define BLANK 2
 static uint8_t *dirty;           /* per cluster: P_* */
 static int free_on_card(uint32_t c);
 static int      rw, poisoned, clean;
 /* Kept by ps2fs_unmount_keep() for the next mount of the same card. */
-static struct { mc_backend_t *b; uint32_t blocks; uint8_t *cache, *base, *loaded; } warm;
+static struct { mc_backend_t *b; uint32_t blocks; uint8_t *cache, *base, *loaded, *part; } warm;
 static atomic_int unsaved;
 
 /* ---- block cache ------------------------------------------------------ */
@@ -48,12 +49,25 @@ static int read_block(uint32_t bl, uint8_t *out)
     return 0;
 }
 
-/* Pointer to an absolute cluster in the cache, or NULL on I/O error. */
+/* Pointer to an absolute cluster in the cache, or NULL on I/O error. Read-only mounts read
+ * just that cluster (2 pages, not 16: a look at a card reads a fifth as much); writable ones the
+ * whole block, as writing compares and rewrites whole blocks. */
 static uint8_t *get(uint32_t c)
 {
     uint32_t bl = c / CPB;
     if (bl >= blocks)
         return NULL;
+    if (!loaded[bl] && !rw && part) {
+        if (!part[c]) {
+            uint8_t *p = base + (size_t)c * CS;
+            for (uint32_t i = 0; i < PPC; i++)
+                if (mc_read_page(B, c * PPC + i, p + i * MC_PAGE_SIZE))
+                    return NULL;
+            memcpy(cache + (size_t)c * CS, p, CS);
+            part[c] = 1;
+        }
+        return cache + (size_t)c * CS;
+    }
     if (!loaded[bl]) {
         uint8_t *p = base + (size_t)bl * MC_BLOCK_SIZE;
         if (read_block(bl, p))
@@ -1085,8 +1099,13 @@ static int replay_journal(void)
      * was being erased or marked) never stand for a write in progress: the copy is discarded
      * and the target is as it was, or already finished. Marks that read well but disagree
      * are not something this program leaves behind: refused. */
-    int torn = mc_read_page(B, j2 * sb.pages_per_block, mk) ||
-               mc_read_page(B, j2 * sb.pages_per_block + 1, mk + MC_PAGE_SIZE);
+    int r1 = mc_read_page(B, j2 * sb.pages_per_block, mk);
+    int r2 = r1 ? 0 : mc_read_page(B, j2 * sb.pages_per_block + 1, mk + MC_PAGE_SIZE);
+    /* Only damage (ECC) is a torn mark. A read that failed otherwise - the card pulled while the
+     * marks were read - says nothing about the journal; deciding on it would write. */
+    if ((r1 && r1 != -EBADMSG) || (r2 && r2 != -EBADMSG) || gone())
+        return -EIO;
+    int torn = r1 || r2;
     memcpy(&v1, mk, 4);
     memcpy(&v2, mk + MC_PAGE_SIZE, 4);
     if (sb.card_flags & 0x10) {                /* card erases to zeroes */
@@ -1230,8 +1249,11 @@ int ps2fs_mount(mc_backend_t *b, int writable)
     kb     = sb.pages_per_block / MC_PAGES_PER_BLOCK;
     blocks = total / MC_PAGES_PER_BLOCK;
     clean  = 0;
+    part = NULL;
     if (warm.b == b && warm.blocks == blocks) {     /* what was read a moment ago */
         cache = warm.cache, base = warm.base, loaded = warm.loaded;
+        if (!rw)                                    /* clusters read on their own too */
+            part = warm.part, warm.part = NULL;
         warm.cache = warm.base = warm.loaded = NULL;
     } else {
         cache  = malloc((size_t)blocks * MC_BLOCK_SIZE);
@@ -1239,10 +1261,12 @@ int ps2fs_mount(mc_backend_t *b, int writable)
         loaded = calloc(blocks, 1);
     }
     warm.b = NULL;
-    free(warm.cache); free(warm.base); free(warm.loaded);
-    warm.cache = warm.base = warm.loaded = NULL;
+    free(warm.cache); free(warm.base); free(warm.loaded); free(warm.part);
+    warm.cache = warm.base = warm.loaded = warm.part = NULL;
     dirty  = calloc(blocks, CPB);
-    if (!cache || !base || !loaded || !dirty || replay_journal() ||
+    if (!rw && !part)
+        part = calloc(blocks, CPB);
+    if (!cache || !base || !loaded || !dirty || (!rw && !part) || replay_journal() ||
         root(&r) || r.de.name[0] != '.' || !(r.de.mode & DF_DIRECTORY) ||
         fat_get(sb.rootdir_cluster, &v) || !(v & FAT_USED)) {
         fprintf(stderr, "[ps2fs] cannot mount: filesystem damaged or unreadable\n");
@@ -1265,10 +1289,10 @@ int ps2fs_mount(mc_backend_t *b, int writable)
 
 void ps2fs_unmount(void)
 {
-    free(cache); free(base); free(loaded); free(dirty);
-    free(warm.cache); free(warm.base); free(warm.loaded);
+    free(cache); free(base); free(loaded); free(dirty); free(part);
+    free(warm.cache); free(warm.base); free(warm.loaded); free(warm.part);
     memset(&warm, 0, sizeof(warm));
-    cache = base = loaded = dirty = NULL;
+    cache = base = loaded = dirty = part = NULL;
     blocks = 0;
 }
 
@@ -1283,10 +1307,10 @@ void ps2fs_unmount_keep(void)
     }
     mc_backend_t *b = B;
     uint32_t n = blocks;
-    uint8_t *c = cache, *o = base, *l = loaded;
-    cache = base = loaded = NULL;
+    uint8_t *c = cache, *o = base, *l = loaded, *pt = part;
+    cache = base = loaded = part = NULL;
     ps2fs_unmount();
-    warm.b = b, warm.blocks = n, warm.cache = c, warm.base = o, warm.loaded = l;
+    warm.b = b, warm.blocks = n, warm.cache = c, warm.base = o, warm.loaded = l, warm.part = pt;
 }
 
 /* ---- format ----------------------------------------------------------- */

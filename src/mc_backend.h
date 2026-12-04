@@ -167,7 +167,7 @@ mc_backend_t *file_backend_open(const char *path, int writable, int ecc);
 /**
  * ps3mca_backend_open - Open a physical PS2 memory card via the PS3 adaptor.
  *
- * Locates the first PS3 Memory Card Adaptor (USB VID 054c PID 02ea),
+ * Locates the PS3 Memory Card Adaptor (USB VID 054c PID 02ea) on ps3mca_port,
  * performs the adaptor initialisation sequence, optionally runs MagicGate
  * authentication if mg_keys is non-NULL, then reads the superblock to
  * determine card geometry.
@@ -183,23 +183,53 @@ mc_backend_t *file_backend_open(const char *path, int writable, int ecc);
  */
 mc_backend_t *ps3mca_backend_open(int writable, const char *mg_keys);
 
+/* Which adaptor ps3mca_backend_open, ps1hw_open and ps1hw_type use: the USB port it is plugged
+ * into ("BUS-PORT.PORT...", as Linux names it), or NULL for the first one in port order. */
+extern const char *ps3mca_port;
+#define PS3MCA_PORT_LEN      32
+#define PS3MCA_MAX_ADAPTORS  8
+
+/* The ports of the adaptors plugged in, in port order, and what each is: a Sony adaptor, an
+ * emulator acting as one (a MemCard PRO2), or not known. Returns how many, or -1. Claims nothing
+ * and sends nothing to a card (one standard string request each). */
+#define PS3MCA_KIND_UNKNOWN   0
+#define PS3MCA_KIND_SONY      1
+#define PS3MCA_KIND_EMULATOR  2
+int ps3mca_list(char (*ports)[PS3MCA_PORT_LEN], int *kinds, int max);
+
 /* Why ps3mca_backend_open failed: ENODEV no adaptor, ENOMEDIUM no card, EBUSY
- * adaptor in use, EACCES no MagicGate login, EMEDIUMTYPE PS1 card, EIO other. */
+ * adaptor in use, EACCES no MagicGate login, EMEDIUMTYPE PS1 card, EAGAIN the
+ * adaptor has no card ready (PS3MCA_NOT_READY), ETIMEDOUT the adaptor stopped
+ * answering, ECANCELED ps3mca_cancel() said so, EIO other. */
 extern int ps3mca_open_error;
+
+/* Card type reported for an adaptor that answers, but not with 0, 1 or 2. */
+#define PS3MCA_NOT_READY 3
+
+/* If set and it returns non-zero, requests to the card fail with -ECANCELED. */
+extern int (*ps3mca_cancel)(void);
 
 /* Have the physical card wrap the content key of a KELF header (at least 128 bytes) for
  * itself. Writes nothing to flash. Checked by asking the card to unwrap it again.
  * 0, -EACCES no retail login, -EINVAL not a KELF, -EILSEQ check failed, -EIO, -ENODEV. */
 int ps3mca_bind(mc_backend_t *b, const uint8_t *header, uint32_t *offset, uint8_t key[32]);
 
-/* Report adaptor and card changes until stop() is non-zero. Sends only AA 40
- * and reads the interrupt endpoint. Returns 0, or -errno (-EBUSY: in use). */
-int ps3mca_watch(int (*stop)(void), void (*adaptor)(int present),
-                 void (*card)(int present, int type));
+/* Report adaptor and card changes until stop() is non-zero, for every adaptor (or only the
+ * one on ps3mca_port), each from its own thread; the callbacks are called one at a time.
+ * Sends only AA 40 (and AA 52 page 0 to wake a MemCard PRO2) and reads the interrupt endpoint.
+ * port is NULL when there is no adaptor at all. present: 0, 1, or PS3MCA_ADAPTOR_BUSY (in use
+ * by another program, retried). Ports in the comma-separated ps3mca_watch_skip are left alone.
+ * plugged (may be NULL) gets every adaptor plugged in, skipped ones too, first and on each change.
+ * Returns 0, or -errno. */
+#define PS3MCA_ADAPTOR_BUSY  2
+extern const char *ps3mca_watch_skip;
+int ps3mca_watch(int (*stop)(void), void (*adaptor)(const char *port, int present),
+                 void (*card)(const char *port, int present, int type),
+                 void (*plugged)(char (*ports)[PS3MCA_PORT_LEN], const int *kinds, int n));
 
 /* PS1 cards: no login, 1024 sectors of 128 bytes, no erase. */
 typedef struct ps1hw ps1hw_t;
-int      ps1hw_type(void);          /* 0 none, 1 PS1, 2 PS2, <0 unknown; sends only AA 40 */
+int      ps1hw_type(void);          /* 0 none, 1 PS1, 2 PS2, PS3MCA_NOT_READY, <0 unknown; sends only AA 40 */
 ps1hw_t *ps1hw_open(void);          /* NULL: see ps3mca_open_error */
 int      ps1hw_read(ps1hw_t *h, uint32_t sector, uint8_t *data);
 /* Writes and reads back. -EBADMSG: the sector does not take the data. */

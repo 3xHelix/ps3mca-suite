@@ -12,7 +12,8 @@ from .util import clean, redact
 
 MAX_LINE = 32 << 20
 ERROR_CODES = {"usage", "no_card", "removed", "busy", "auth", "ecc", "io", "space", "exists",
-               "notfound", "readonly", "mismatch", "badfs", "unsupported", "cancelled", "confirm"}
+               "notfound", "readonly", "mismatch", "badfs", "unsupported", "cancelled", "confirm",
+               "not_ready"}
 HW_WRITERS = {"put": 0, "import": 0, "copy": 2, "rm": 0, "restore": 1, "format": 0, "undelete": 0, "sign": 0}
 
 
@@ -102,7 +103,7 @@ def build(cmd, *args, confirm_id=None, pre_backup=None, opts=()):
     args = [str(a) for a in args]
     if cmd in HW_WRITERS:
         i = HW_WRITERS[cmd]
-        if len(args) > i and args[i] == "hw":
+        if len(args) > i and guard.is_hw_name(args[i]):
             if not (isinstance(confirm_id, str) and len(confirm_id) == 16
                     and all(c in "0123456789abcdefABCDEF" for c in confirm_id)):
                 raise guard.Refused("No confirmed card ID for a hardware write.")
@@ -122,7 +123,7 @@ def build(cmd, *args, confirm_id=None, pre_backup=None, opts=()):
 
 class ToolTask(Task):
     def __init__(self, program, args, label, writes=False, keys=""):
-        super().__init__(label, uses_hw="hw" in args[1:], writes=writes)
+        super().__init__(label, uses_hw=guard.has_hw(args[1:]), writes=writes)
         self.program, self.args = program, list(args)
         if keys and self.uses_hw:
             self.args += ["--keys", keys]
@@ -208,13 +209,19 @@ class ToolTask(Task):
         self._finish(self._parser.outcome(code, status == QProcess.ExitStatus.CrashExit))
 
 
+def _port_ok(p):
+    """A USB port as the tool names it, e.g. "3-1.2"."""
+    return isinstance(p, str) and 0 < len(p) < 32 and all(c in "0123456789-." for c in p)
+
+
 class WatchTask(ToolTask):
     """`watch`: long-running, hardware presence only."""
 
-    def __init__(self, program, on_card, on_adaptor, keys=""):
-        super().__init__(program, ["watch"], "Watching for cards")
+    def __init__(self, program, on_card, on_adaptor, keys="", skip=(), on_ports=None):
+        skip = [p for p in skip if _port_ok(p)]
+        super().__init__(program, ["watch", *(["--skip", ",".join(skip)] if skip else [])], "Watching for cards")
         self.uses_hw = True
-        self._on_card, self._on_adaptor = on_card, on_adaptor
+        self._on_card, self._on_adaptor, self._on_ports = on_card, on_adaptor, on_ports
 
     @property
     def cancellable(self):
@@ -226,8 +233,16 @@ class WatchTask(ToolTask):
         super()._start()
 
     def on_event(self, ev):
+        port = ev.get("port")
+        if port is not None and not _port_ok(port):
+            return
         if ev["ev"] == "card" and isinstance(ev.get("present"), bool):
             t = ev.get("type")
-            self._on_card(ev["present"], t if t in (0, 1, 2) else 0)
+            self._on_card(ev["present"], t if t in (0, 1, 2, 3) else 0, port)     # 3: no card ready
         elif ev["ev"] == "adaptor" and isinstance(ev.get("present"), bool):
-            self._on_adaptor(ev["present"])
+            self._on_adaptor(ev["present"], port, ev.get("busy") is True)
+        elif ev["ev"] == "adaptors" and isinstance(ev.get("ports"), list) and self._on_ports:
+            kinds = ev.get("kinds") if isinstance(ev.get("kinds"), list) else []
+            pairs = [(p, kinds[i] if i < len(kinds) and kinds[i] in ("sony", "emulator") else "unknown")
+                     for i, p in enumerate(ev["ports"][:16]) if _port_ok(p)]
+            self._on_ports([p for p, _ in pairs], [k for _, k in pairs])

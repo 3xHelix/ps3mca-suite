@@ -8,6 +8,8 @@
 Nothing here ever uses SIGKILL.
 """
 
+import time
+
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from .tasks import failure
@@ -16,14 +18,18 @@ from .tool import WatchTask
 
 class HwArbiter(QObject):
     state_changed = Signal(str)
-    card = Signal(bool, int)            # presence events from watch
-    adaptor = Signal(bool)
+    card = Signal(bool, int, object)    # presence events from watch: present, type, USB port or None
+    adaptor = Signal(bool, object, bool)  # present, USB port (None: no adaptor at all), in use by another program
+    ports = Signal(list, list)          # every adaptor plugged in, by port, and its kind, when that changes
     mount_changed = Signal(object)      # MountInfo or None
     line = Signal(str, str)
     watch_failed = Signal(object)       # Outcome
 
     STOP_LIMIT_MS = 10000
     RESTART_MS = 350
+    # A watch reports every adaptor within ~0.3 s of starting (measured with two). Stopping it sooner for
+    # the first card's load would leave the other card unreported until the watch runs again.
+    SETTLE_MS = 400
 
     def __init__(self, make_watch, probe, lock, parent=None):
         super().__init__(parent)
@@ -32,6 +38,8 @@ class HwArbiter(QObject):
         self.active = None
         self.watch = None
         self.watch_wanted = False
+        self.skip = ()              # ports the watch leaves alone
+        self._watch_at = 0.0
         self.holder = None          # Operation with exclusive use
         self.mount = None           # current hardware MountInfo
         self.foreign = []
@@ -154,6 +162,10 @@ class HwArbiter(QObject):
                 return
             del scan
         if self.watch:
+            young = self.SETTLE_MS - int((time.monotonic() - self._watch_at) * 1000)
+            if young > 0 and not self.watch.cancel_requested:
+                QTimer.singleShot(young, self._pump)
+                return self._settle()
             self._stop_watch()
             return self._settle()
         self._restart.stop()
@@ -180,7 +192,11 @@ class HwArbiter(QObject):
             self._restart.start(self.RESTART_MS)
 
     # -- watch --------------------------------------------------------------
-    def set_watch(self, wanted):
+    def set_watch(self, wanted, skip=None):
+        if skip is not None and tuple(skip) != self.skip:
+            self.skip = tuple(skip)
+            if self.watch:              # restarted with the new list once it has stopped
+                self._stop_watch()
         self.watch_wanted = wanted
         if wanted:
             self._maybe_watch()
@@ -194,22 +210,23 @@ class HwArbiter(QObject):
         self.rescan()
         if self.mount or self.foreign:
             return
-        w = self._make_watch(self._on_card, self._on_adaptor)
+        w = self._make_watch(self._on_card, self._on_adaptor, self.skip, on_ports=self.ports.emit)
         if w is None:
             return
         self.watch = w
+        self._watch_at = time.monotonic()
         w.line.connect(self.line)
         w.finished.connect(lambda o, w=w: self._watch_done(w, o))
         w.start()
         self._settle()
 
-    def _on_card(self, present, kind):
+    def _on_card(self, present, kind, port=None):
         self._backoff = 0
-        self.card.emit(present, kind)
+        self.card.emit(present, kind, port)
 
-    def _on_adaptor(self, present):
+    def _on_adaptor(self, present, port=None, busy=False):
         self._backoff = 0
-        self.adaptor.emit(present)
+        self.adaptor.emit(present, port, busy)
 
     def _stop_watch(self):
         if self.watch and not self.watch.cancel_requested:
@@ -256,4 +273,5 @@ class HwArbiter(QObject):
 
 
 def watch_factory(program):
-    return lambda on_card, on_adaptor: WatchTask(program, on_card, on_adaptor)
+    return lambda on_card, on_adaptor, skip=(), on_ports=None: WatchTask(program, on_card, on_adaptor, skip=skip,
+                                                                         on_ports=on_ports)

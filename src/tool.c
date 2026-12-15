@@ -3095,6 +3095,9 @@ static void cmd_sign(char **a)
         refuse_readonly(b);
     if (strcmp(G(b)->d.maker, "third-party") == 0)  /* FreeMcBoot is only installed on Sony cards */
         die("readonly", "only a card that answers like a Sony card can sign");
+    if (strcmp(G(b)->d.mmce, "bridge") == 0)
+        die("unsupported", "signing through an emulator plugged in as the adaptor has not been tried; "
+                           "put it in a Sony adaptor to sign");
     int r = ps3mca_bind(G(b)->in, f, &off, key);
     if (r == -EINVAL)
         die("unsupported", "%s is not a signed program", a[1]);

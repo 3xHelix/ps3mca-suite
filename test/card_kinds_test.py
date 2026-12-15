@@ -130,27 +130,37 @@ def fsck(img):
     p = subprocess.run([sys.executable, "-I", HERE + "/fsck.py", raw, raw + ".json"], capture_output=True, text=True)
     return json.load(open(raw + ".json")) if os.path.exists(raw + ".json") else {}, [l for l in p.stdout.splitlines() if l.startswith("ERR")] + ([] if "lost 0" in p.stdout else ["lost"])
 def fresh(src=IMG2): c = tmp(); open(c, "wb").write(open(src, "rb").read()); return c
-i1, i2 = hw("info", "fakehw", img=IMG, kind="mmce"), hw("info", "fakehw", img=IMG2, kind="mmce"); ID = i2["card_id"]
-ok("mmce: every virtual card has its own id", i1["card_id"] != ID and len(ID) == 16 and i2["volatile"] and not i2["readonly"], (i1, i2)); ok("mmce: id is stable", hw("info", "fakehw", img=IMG2, kind="mmce")["card_id"] == ID)
-ok("mmce: device matters too", hw("info", "fakehw", img=IMG2, kind="mmce", id=1)["card_id"] != ID); ok("sony id does not depend on contents", hw("info", "fakehw", img=IMG)["card_id"] == hw("info", "fakehw", img=IMG2)["card_id"])
-c = fresh(); ok("sony unaffected: no pre-backup needed", hw("rm", "fakehw", "SAVE1", "--confirm-id", hw("info", "fakehw", img=c)["card_id"], img=c)["ev"] == "result")
 other = tmp(); T("create", other, "--size", 8, "--format", "ps2"); T("import", other, P, "--as", "ELSE"); FULL = fsck(IMG2)[0]; ok("fixture sane", len(FULL) == 5 and not fsck(IMG2)[1], fsck(IMG2))
-ops_ = {"import": ("import", "fakehw", P, "--as", "NEW"), "overwrite": ("import", "fakehw", P, "--as", "SAVE2", "--overwrite"), "copy": ("copy", IMG, "SAVE", "fakehw", "--as", "B"), "rm": ("rm", "fakehw", "SAVE1"),
-        "restore": ("restore", other, "fakehw"), "format": ("format", "fakehw")}
-for n, a in ops_.items():
-    def ref(what, code, *x, img=None, **f):
-        q = fresh(img or IMG2); h = sha(q); r = hw(*x, img=q, kind="mmce", **f); ok(f"mmce {n} {what}", r.get("code") == code and r["ops"] == 0 and sha(q) == h, r); return r
-    pb = lambda: ("--pre-backup", tmp())
-    ref("without backup", "usage", *a, "--confirm-id", ID); ref("without id", "confirm", *a, *pb()); ref("wrong id", "confirm", *a, *pb(), "--confirm-id", "0" * 16)
-    ref("another virtual card", "confirm", *a, *pb(), "--confirm-id", ID, img=IMG); ref("another device", "confirm", *a, *pb(), "--confirm-id", ID, id=1); ref("the device's own id", "confirm", *a, *pb(), "--confirm-id", hw("info", "fakehw", img=IMG2)["card_id"])
-    for k in (1, 120, 5000, 16000): ref(f"pulled at read {k}", "removed", *a, *pb(), "--confirm-id", ID, pull_read=k)
-    q, p = fresh(), tmp(); r = hw(*a, "--pre-backup", p, "--confirm-id", ID, img=q, kind="mmce"); files, errs = fsck(q); ok(f"mmce {n} works", r["ev"] == "result" and sha(p) == sha(IMG2) and not errs, (r, errs)); total = r["ops"]
-    ok(f"mmce {n} returns the new id", r.get("card_id") == hw("info", "fakehw", img=q, kind="mmce")["card_id"] and r.get("card_id") != ID or n == "overwrite" and r.get("card_id"), r)
-    for k in sorted(set([1, 2, 3, total - 1, total] + list(range(1, total, max(1, total // 14))))):
-        q, p = fresh(), tmp(); r = hw(*a, "--pre-backup", p, "--confirm-id", ID, img=q, kind="mmce", cut=k); ok(f"mmce {n} cut {k}: reported, backup kept", r.get("code") in ("removed", "io") and sha(p) == sha(IMG2), r)
-        x = T("backup", q, tmp()); y = T("check", q); z = T("ls", q); f2 = {e["path"] for e in z.get("entries", []) if not e["dir"]}
-        if n in ("import", "copy"): ok(f"mmce {n} cut {k}: nothing lost", {f"SAVE{m}/file" for m in range(5)} <= {e.lstrip("/") for e in f2}, z)
-        os.unlink(q); os.unlink(p)
+c = fresh(); ok("sony unaffected: no pre-backup needed", hw("rm", "fakehw", "SAVE1", "--confirm-id", hw("info", "fakehw", img=c)["card_id"], img=c)["ev"] == "result")
+# a PRO2 behind the Sony adaptor (mmce) and one plugged in as the adaptor itself (bridge: pages by AA 52/57)
+for E, EK in (("mmce", {"kind": "mmce"}), ("bridge", {"kind": "third", "state": "pro2"})):
+    i1, i2 = hw("info", "fakehw", img=IMG, **EK), hw("info", "fakehw", img=IMG2, **EK); ID = i2["card_id"]
+    ok(E + ": every virtual card has its own id", i1["card_id"] != ID and len(ID) == 16 and i2["volatile"] and not i2["readonly"], (i1, i2)); ok(E + ": id is stable", hw("info", "fakehw", img=IMG2, **EK)["card_id"] == ID)
+    ok(E + ": device matters too", hw("info", "fakehw", img=IMG2, **EK, id=1)["card_id"] != ID); ok("sony id does not depend on contents", hw("info", "fakehw", img=IMG)["card_id"] == hw("info", "fakehw", img=IMG2)["card_id"])
+    ops_ = {"import": ("import", "fakehw", P, "--as", "NEW"), "overwrite": ("import", "fakehw", P, "--as", "SAVE2", "--overwrite"), "copy": ("copy", IMG, "SAVE", "fakehw", "--as", "B"), "rm": ("rm", "fakehw", "SAVE1"),
+            "restore": ("restore", other, "fakehw"), "format": ("format", "fakehw")}
+    for n, a in ops_.items():
+        def ref(what, code, *x, img=None, **f):
+            q = fresh(img or IMG2); h = sha(q); r = hw(*x, img=q, **EK, **f); ok(f"{E} {n} {what}", r.get("code") == code and r["ops"] == 0 and sha(q) == h, r); return r
+        pb = lambda: ("--pre-backup", tmp())
+        ref("without backup", "usage", *a, "--confirm-id", ID); ref("without id", "confirm", *a, *pb()); ref("wrong id", "confirm", *a, *pb(), "--confirm-id", "0" * 16)
+        ref("another virtual card", "confirm", *a, *pb(), "--confirm-id", ID, img=IMG); ref("another device", "confirm", *a, *pb(), "--confirm-id", ID, id=1); ref("the device's own id", "confirm", *a, *pb(), "--confirm-id", hw("info", "fakehw", img=IMG2)["card_id"])
+        for k in (1, 120, 5000, 16000):     # the bridge's first read is the wake-up: pulled then, it has no card ready
+            ref(f"pulled at read {k}", "not_ready" if E == "bridge" and k == 1 else "removed", *a, *pb(), "--confirm-id", ID, pull_read=k)
+        q, p = fresh(), tmp(); r = hw(*a, "--pre-backup", p, "--confirm-id", ID, img=q, **EK); files, errs = fsck(q); ok(f"{E} {n} works", r["ev"] == "result" and sha(p) == sha(IMG2) and not errs, (r, errs)); total = r["ops"]
+        ok(f"{E} {n} returns the new id", r.get("card_id") == hw("info", "fakehw", img=q, **EK)["card_id"] and r.get("card_id") != ID or n == "overwrite" and r.get("card_id"), r)
+        for k in sorted(set([1, 2, 3, total - 1, total] + list(range(1, total, max(1, total // 14))))):
+            q, p = fresh(), tmp(); r = hw(*a, "--pre-backup", p, "--confirm-id", ID, img=q, **EK, cut=k); ok(f"{E} {n} cut {k}: reported, backup kept", r.get("code") in ("removed", "io") and sha(p) == sha(IMG2), r)
+            x = T("backup", q, tmp()); y = T("check", q); z = T("ls", q); f2 = {e["path"] for e in z.get("entries", []) if not e["dir"]}
+            if n in ("import", "copy"): ok(f"{E} {n} cut {k}: nothing lost", {f"SAVE{m}/file" for m in range(5)} <= {e.lstrip("/") for e in f2}, z)
+            os.unlink(q); os.unlink(p)
+    if E == "bridge":   # its erase is blank pages written one by one: a stop between any two must leave the journal readable
+        a = ("rm", "fakehw", "SAVE1"); total = hw(*a, "--pre-backup", tmp(), "--confirm-id", ID, img=fresh(), **EK)["ops"]
+        for k in range(1, total + 1):
+            q = fresh(); r = hw(*a, "--pre-backup", tmp(), "--confirm-id", ID, img=q, **EK, cut=k, notear=1); c = T("check", q)
+            ok(f"bridge rm cut {k}/{total}, page not written: journal fine", r.get("code") in ("removed", "io") and c.get("journal") in ("clean", "pending") and not c.get("errors"), (r, c))
+            y = hw("rm", "fakehw", "SAVE3", "--pre-backup", tmp(), "--confirm-id", hw("info", "fakehw", img=q, **EK)["card_id"], img=q, **EK)
+            ok(f"bridge rm cut {k}: writable again", y["ev"] == "result" and T("check", q).get("error_count") == 0, y); os.unlink(q)
 # --- format without a backup ---
 for kind in ("sony", "mmce"):
     cid = hw("info", "fakehw", img=IMG2, kind=kind)["card_id"]; NB = ("format", "fakehw", "--no-pre-backup")

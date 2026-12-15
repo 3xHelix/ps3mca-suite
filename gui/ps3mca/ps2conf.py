@@ -181,7 +181,7 @@ class IpconfigFile:
 class Field:
     key: str
     label: str
-    kind: str = "text"                 # text | int | bool | choice | ip | color | path | secret
+    kind: str = "text"                 # text | int | bool | choice | ip | ip_opt (may be empty) | color | path | secret
     group: str = ""
     help: str = ""
     choices: list = dfield(default_factory=list)      # [(value, label)]
@@ -216,7 +216,9 @@ class Field:
             if v in [c[0] for c in self.choices]:
                 return v
             raise ConfError(f"{self.label}: not one of the choices.")
-        if self.kind == "ip":
+        if self.kind == "ip_opt" and not v:
+            return ""
+        if self.kind in ("ip", "ip_opt"):
             try:
                 return str(ipaddress.IPv4Address(v))
             except ValueError:

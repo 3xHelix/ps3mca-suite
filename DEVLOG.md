@@ -258,6 +258,85 @@ With a Sony adaptor (3-1) and a PRO2 acting as one (5-4.2) both plugged in, card
 - Not changed: a Sony page read is 7 round trips (81 23, 4 x 81 43 of 128 bytes, the spare, 81 81) at ~1 ms each,
   ~6.2 ms a page; larger 0x43 chunks saved 9% when tried. The PRO2 reads any page in ~3.5 ms, in order or not.
 
+## Writing through a MemCard PRO2 plugged in as the adaptor, 2026-12-04
+- The write frame is Sony's PS3 library's, as decompiled in sd2psXtd's MCA notes: `AA 57 03 <page LE32> <512 data +
+  16 spare> 55 2B` (537 bytes), answered `55 5A`. The library has no PS2 erase command.
+- Probed on a spare virtual card (MemoryCard1 channel 2, at first taken for channel 8; backed up first), one page in the last free cluster: 55 5A in 1.2 ms,
+  read back as written, then the blank page written back over it (so no erase is needed), and the whole card re-read
+  equal to the backup. The spare bytes read back are the PRO2's own ECC, not the ones sent.
+- Now: page writes go by AA 57 (bridge_write); an erase (the journal's) writes blank pages; a block written whole is
+  not erased first (it would double the writes). The bridge's 8 MB cards are writable under the same rules as any
+  emulator (pre-backup, the virtual card's ID confirmed). Signing (FreeMcBoot) through it stays refused: untried.
+- Simulated: FAKE_STATE=pro2 takes AA 57, with FAKE_CUT/FAKE_PULL_READ/FAKE_BADBLOCK; card_kinds_test runs its
+  emulator write suite (refusals, pulls at reads, cuts at every stage of import/overwrite/copy/rm/restore/format) for
+  both a PRO2 behind the Sony adaptor and one as the adaptor. Pulled at the very first read, the bridge says not_ready.
+- On the PRO2, that card: imported OPL (24 KB) and BOOT (362 KB) exported from the FMCB card, 68 s and 86 s (60 s of
+  each is the pre-backup); a separate re-read checked clean and both saves exported byte-equal to the originals; rm
+  63 s; restore of the card's first backup 147 s (50 blocks, verified), after which the card's ID was its first one
+  again and only block 1023, the journal's copy block, differed from the first backup.
+
+## The PS2's own network settings in the settings editor, 2026-12-05
+- Read the card in the Sony adaptor: "Your Network Configuration" (BWNETCNF) holds an index and net000.cnf in plain
+  text and ifc000.dat/dev000.dat scrambled with the console's i.LINK ID (ps2sdk netcnf: inverted 16-bit words,
+  rotated 1-8 bits in a cycle of 24). The known first line gives 19 of the amounts, the netcnf keywords the rest;
+  re-encoding gave the files' exact bytes back. Plain files are no way around it: the reader, not the file, decides.
+- gui/ps3mca/netcnf.py: learning the amounts (only a unique answer that turns every file into netcnf text), decode
+  and encode, the first configuration as fields (name, automatic or manual address, netmask, gateway as the default
+  route, DNS 1/2 as nameserver lines in order, link speed, PPPoE name and password), every other line kept, and a
+  new folder as the PS2 writes it for the Network Adaptor (copy-protected, its icons).
+- PS2 Settings has a "PS2 network" page. Reading the index adds the files it lists and the icons; the learned
+  amounts and icons are kept in the data folder (netcnf/consoles.json), named by a hash, never logged. A card
+  without the folder is offered the settings for a PS2 learned before; it goes on as a new save (import, so a
+  backup first on emulators). Edits use put with --expect-sha, as the other settings files.
+- Live, read only: the editor read all six files through the Sony adaptor in about 1.4 s and showed them.
+  Not yet tried: a changed or created configuration on the PS2 itself.
+- Created for that PS2, named "PS3MCA test", on the PRO2's MemoryCard1 channel 2 (backed up first): imported and
+  verified, read back with the same key, icons byte-equal. The card had kept every earlier write across a channel
+  switch, so the PRO2 does save to its SD card; only block 1023, the journal's copy, had been blanked by something.
+  The PRO2's state through its relay (the Manage screen's client) confirmed which channel was loaded.
+
+## Sony adaptor: reading a page in 3 pieces instead of 5, 2026-12-05
+- Measured on a Sony card in the Sony adaptor (speed, reads only): 5.98 ms a page = read start 0.22 + 5 reads
+  (4 x 128 data, 16 spare) ~1.12 each + finish 0.17. Pieces of 16/32/64/128 bytes: 0.33/0.49/0.78/1.32 ms, so
+  ~0.2 ms a request plus ~8 us a byte: the card's link (about 1 Mbit/s), not USB, is most of it.
+- Requests queued ahead (libusb async, 2 to 7 outstanding) confuse the adaptor: wrong answers, then no card until
+  it is reconnected. One at a time through the async path was 52 ms a page. Not usable.
+- Fewer requests: the page's 528 bytes in 3 pieces of 176 (a frame's length byte holds at most 255 with the
+  6-byte header): 5.41 ms a page, a full backup 89 s instead of 98, the same bytes. Now done for cards that answer
+  like Sony's (the only ones measured); any failure goes back to 128-byte pieces for the rest of the session.
+  Simulated: FAKE_SHORT=1, a card that refuses more than 128 bytes at a time.
+
+## Save files from other tools: .max .cbs .xps .sps .psv, 2026-12-05
+- Research (an agent, sources in docs/SAVE_FORMATS.md): byte layouts, LZARI, the CBS RC4 state, the XPS checksum
+  and the PSV signature, each checked on real files (mymcplus test data: one save in every format, two PS3 exports).
+- gui/ps3mca/formats/saves.py reads all of them into psu.Save (or a PS1 .mcs) by content; lzari.py decodes,
+  aes128.py checks PSV signatures (FIPS-197 vector). write_psv / write_psv_ps1 sign with a fixed seed. On the real
+  files: every format unpacked to the .psu's exact files; both PS3 signatures valid; a PS1 .psv written back equal
+  to the PS3's own apart from seed and signature; a PS2 one equal except junk the PS3 leaves after names.
+- The app: import and drop take all of them (converted to .psu/.mcs off the UI thread, then the usual import);
+  Saves > Export for PS3 (.psv). A PS1 save offered to a PS2 card, or the other way, is refused before anything.
+- Sony adaptor writes: 0.19 s a block, half of it the read-back (already in the long pieces); 176-byte write
+  pieces would save ~3%. Not done.
+
+## Review of the PRO2, network and save-format work, 2026-12-15
+A reviewer agent went over 8dc5f4d..d3a525b; every finding was re-run before fixing.
+- PRO2 as the adaptor: its "erase" blanked a block page 0 first. Stopped between page 0 and 1 of the journal block,
+  the marks read (blank, mark): "journal is inconsistent", every later write refused. Now last page first, so a stop
+  leaves (mark, blank), which is discarded as unfinished. FAKE_NOTEAR=1 makes a cut AA 57 write nothing (the old cut
+  wrote 200 bytes, which hid it); card_kinds cuts an rm at every step and writes again afterwards. On hardware
+  (MemoryCard1-8): backup, import, export (same bytes), rm, check clean; the card's files equal the backup's.
+- Network editor: a value the file cannot hold (a comma in the name, DNS 2 without DNS 1) is reported instead of
+  an exception in the slot; DNS 1 and 2 are set together (clearing both left the old DNS 2 behind). Learning a key
+  decodes once per trial (16 KB: 3.8 s -> 0.1 s) and refuses files over 16 KB.
+- .psv: sizes summed before any copy (entries sharing bytes took 619 MB for a 2 MB file; now 18 MB, refused).
+  A mixed import passes files the app reads itself straight through, so a .psx beside a .psv is no longer refused.
+- Not changed: PPPoE files (a missing dhcp flag reads as manual; no real file to check against), odd-length .dat
+  files (the last byte's scrambling is only checked against our own decoder).
+- PRO2 as the adaptor: jb2 is no longer blanked again before a journalled write when it is still blank from our
+  own last blank (forgotten on any write to it, a failed blank, a lost session, card init). Simulated: a 200 KB
+  import 2046 -> 1566 page writes, rm 132 -> 116; cut at every rm step and 245 import points, all clean and writable.
+  On hardware the 200 KB import went 73.8 s -> 72.0 s: 58 s of it is the pre-backup, a page write is ~1.2 ms.
+
 ## Faster writes to large cards, 2026-12-02
 Measured with the simulated adaptor on a copy of the 128 MB card (FAKE_RLOG lists every page read and programmed):
 importing a 78 KB save read 4807 pages, 2032 of them two whole passes over the 512 KB allocation table (free space

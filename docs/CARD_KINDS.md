@@ -114,8 +114,14 @@ PS3 library rather than the adaptor: pages are read with AA 52 (the Sony adaptor
 command it does not know is left unanswered, after which it answers nothing but AA 40 (with 55 AF) until the next
 AA 52. The program wakes it with a read of page 0 and then reads all pages that way (about 3 ms a page; an 8 MB
 backup takes about a minute). It is shown as "MemCard Pro2 acting as the adaptor", drawn as the PRO2 with its Manage
-screen (also while it has no card ready, which only it answers with 55 AF), and is read-only: writing through it (AA 57)
-has not been tried. Its replies leave out spare bytes 10 and 11, which are filled in from the data.
+screen (also while it has no card ready, which only it answers with 55 AF). Its replies leave out spare bytes 10 and
+11, which are filled in from the data.
+Its 8 MB cards are written as the PS3 writes, one page per AA 57 (`AA 57 03 <page LE32> <528 bytes> 55 2B`, answered
+55 5A in about 1.2 ms; the frame is from Sony's library as decompiled for sd2psXtd). Measured 2026-12-04 on a spare
+virtual card: the page reads back as written, a page is overwritten without an erase, and the PRO2 keeps the ECC it
+computes, not the spare bytes sent. There is no erase command, so an erase (the journal's) writes blank pages, and a
+block that is written whole is not erased first. Writes keep the same rules as for any emulator: a backup first and
+the virtual card's ID confirmed. Signing (FreeMcBoot) through it has not been tried and is refused.
 Telling it from a Sony adaptor without opening it: the Sony adaptor's firmware answers string descriptor 1
 ("Renesas") and 3 ("000000000000"), which its device descriptor does not list; the PRO2 copies the descriptor and
 refuses them. `ps3mca-cli adaptors` reports this as kind sony or emulator.

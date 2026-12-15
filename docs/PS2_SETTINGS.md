@@ -63,3 +63,28 @@ wLaunchELF from their source code, FreeMcBoot 1.966 from its binaries (its sourc
 
 - One line, `IP NETMASK GATEWAY`, single spaces, at most 47 bytes. Read by uLaunchELF (FTP, PS2Net), ps2link and
   SMS; OPL only when it has no `conf_network.cfg`. Without it uLaunchELF uses 192.168.0.10.
+
+## The PS2's own network settings: `BWNETCNF` ("Your Network Configuration")
+
+Made by Sony's network startup disc and read by online games through Sony's `netcnf` module (reconstructed in
+ps2sdk, `iop/network/netcnf`). The editor shows the first configuration of the folder.
+
+- `BWNETCNF/BWNETCNF`, the index, plain: `type,1,file,name` per line; type 0 a combination, 1 a connection,
+  2 an adaptor. `net000.cnf`, plain: `interface "name" "ifc000.dat" "dev000.dat"`.
+- `ifcNNN.dat` (connection) and `devNNN.dat` (adaptor) are scrambled: each little-endian 16-bit word inverted and
+  rotated, by amounts from 1 to 8 (every third 1 to 4) in a cycle of 24, all derived from the console's i.LINK ID.
+  Whether a file is unscrambled is decided by the game reading it, not by the file, so plain files are no way
+  around this: only the PS2 that wrote them reads them.
+- Every file starts with `# <Sony Computer Entertainment Inc.>` and a blank line, which gives the first 19
+  amounts; the other 5 are the only ones that make the whole text read as netcnf keywords. The app learns them from
+  a card, keeps them on this computer (`netcnf/consoles.json` in its data folder, with the folder's two icons), and
+  can then edit that PS2's settings on any card, or create them on a card that has none. The console ID itself is
+  never rebuilt, shown or logged.
+- Lines as netcnf writes them: `type nic`, `dhcp` or `-dhcp`, `address "…"`, `netmask "…"`,
+  `nameserver add …` (in order: DNS 1, DNS 2), `route add -net 0.0.0.0 gw … netmask 0.0.0.0` (the gateway),
+  `phy_config auto|tx_fd|tx|10_fd|10|tx_fd_pause|10_fd_pause` (in the adaptor file), `auth_name`/`auth_key` for
+  PPPoE. Lines the editor does not know are kept as they are. Switching to an automatic address removes the
+  address, netmask and gateway lines.
+- A new folder is what the PS2 writes for the Network Adaptor with an automatic address: the index, `net000.cnf`,
+  `ifc000.dat`, `dev000.dat`, `SYS_NET.ICO` and `icon.sys`; the folder copy-protected (mode 0x842F), files 0x8497.
+  netcnf replaces the two icons with its own when their sizes are not 33,688 and 964 bytes.

@@ -11,7 +11,8 @@
  *   PRO2 in adaptor mode with no card ready; mute: AA 40 says PS2, card commands unanswered.
  *   FAKE_STATE=pro2: a PRO2 acting as the adaptor as measured: it starts jammed (AA 40 55 AF, card
  *   commands unanswered); an AA 52 page read answers and clears that; the 8b ping goes unanswered
- *   and jams it again, as do page commands (81 2x but 26/27/28/11); GetSpecs gives megabits. Unanswered commands are counted in a fourth FAKE_STATS field.
+ *   and jams it again, as do page commands (81 2x but 26/27/28/11); GetSpecs gives megabits. AA 57
+ *   writes a page (it overwrites, no erase); FAKE_CUT, FAKE_PULL_READ and FAKE_BADBLOCK apply (FAKE_NOTEAR=1: the cut page is not written at all). Unanswered commands are counted in a fourth FAKE_STATS field.
  *   FAKE_KILL=N      exit at the N-th image block write (file_backend.c is built
  *                    with -Dfwrite=cut_fwrite)      FAKE_TRACE=FILE  pages programmed
  *   FAKE_FLIP=N FAKE_AT=K   byte K of the N-th image block write is stored wrongly
@@ -24,6 +25,7 @@
  *   FAKE_STALE=N  N events from before we started; like the real endpoint, polled every 64 ms, one
  *   arrives per poll, to a request that is waiting then (however short its own timeout).
  *   FAKE_STATS=FILE  "erases+programs reads illegal" written at exit
+ *   FAKE_SHORT=1     the card refuses reads of more than 128 bytes at a time (55 AF)
  *   FAKE_RLOG=FILE   every page read ("r N"), block erased ("e N") and page programmed ("w N"), in order
  * A second adaptor, on USB port 1-2 (the first is on 1-1), is there if FAKE_CARD2 is set. It reads
  * every variable above with a 2 appended (FAKE_STATE2, FAKE_STATS2, FAKE_EVENTS2, ...) and
@@ -162,6 +164,7 @@ static void cmd(const unsigned char *p, int len) { if (state("ps1")) { cmd1(p, l
         if (rlog) fprintf(rlog, "r %ld\n", (long)rpage);
         break;
     case 0x43: n = p[2]; if (off + n > PG) { illegal++; break; }
+        if (n > 128 && num("FAKE_SHORT") == 1) { reply[0] = 0x55; reply[1] = 0xaf; rlen = 2; return; }   /* a card that reads 128 at most */
         memcpy(r + 4, nand + (long)rpage * PG + off, n); off += n; r[4 + n] = edc(r + 4, n); r[5 + n] = 0x5a; break;
     case 0x22: wpage = r32(p + 2); off = 0; if (wpage >= pages) illegal++, wpage = 0;
         break;
@@ -189,7 +192,20 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *d, unsigned char e, u
         if (n == 2 && b[0] == 0xaa && b[1] == 0x40) { reply[0] = 0x55; reply[1] = state("notready") || (state("pro2") && jam) ? 0xaf : removed || state("nocard") ? 0 : state("ps1") ? 1 : 2; rlen = 2; }
         else if (state("pro2") && n == 9 && b[0] == 0xaa && b[1] == 0x52 && b[2] == 3 && b[7] == 0x55 && b[8] == 0x2b) {
             long pg = b[3] | b[4] << 8 | (long)b[5] << 16 | (long)b[6] << 24; if (pg >= pages) { illegal++; pg = 0; }
-            reply[0] = 0x55; reply[1] = 0x5a; reply[2] = PG & 0xff; reply[3] = PG >> 8; memcpy(reply + 4, nand + pg * PG, 512 + 10); memcpy(reply + 4 + 522, nand + pg * PG + 524, 4); rlen = PG + 2; reads++; jam = 0; }
+            if (!removed && ++reads == num("FAKE_SIG_READ")) raise(SIGTERM);
+            if (!removed && reads == num("FAKE_PULL_READ")) removed = 1;
+            if (rlog && !removed) fprintf(rlog, "r %ld\n", pg);
+            if (!removed) { reply[0] = 0x55; reply[1] = 0x5a; reply[2] = PG & 0xff; reply[3] = PG >> 8; memcpy(reply + 4, nand + pg * PG, 512 + 10); memcpy(reply + 4 + 522, nand + pg * PG + 524, 4); rlen = PG + 2; jam = 0; } }
+        else if (state("pro2") && !jam && n == 537 && b[0] == 0xaa && b[1] == 0x57 && b[2] == 3 && b[535] == 0x55 && b[536] == 0x2b) {
+            long pg = r32(b + 3); if (pg >= pages) { illegal++; pg = 0; }    /* overwrites: no erase needed */
+            if (removed) ;                                                      /* no reply */
+            else if (op()) { if (num("FAKE_NOTEAR") != 1) memcpy(nand + pg * PG, b + 7, 200); }  /* pulled: half written (FAKE_NOTEAR=1: not at all), no reply */
+            else {
+                if (trace) fprintf(trace, "%ld\n", pg);
+                if (rlog) fprintf(rlog, "w %ld\n", pg);
+                memcpy(nand + pg * PG, b + 7, PG); used[pg] = 1;
+                if (pg / 16 == num("FAKE_BADBLOCK")) nand[pg * PG] ^= 0xff;
+                reply[0] = 0x55; reply[1] = 0x5a; rlen = 2; } }
         else if (n == 9 && b[0] == 0xaa && b[1] == 0x52 && !state("pro2") && !state("notready") && !state("mute")) {
             reply[0] = 0x55; reply[1] = 0xa4; rlen = 2; }  /* the Sony adaptor refuses Sony's own page read */
         else if (state("notready") || state("mute") || (state("pro2") && (jam || (n >= 6 && (b[4] == 0x8b || (b[4] == 0x81 && b[5] < 0x30)

@@ -10,7 +10,7 @@ import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import ident, tool
+from . import ident, netcnf, tool
 from .guard import is_hw_name
 from .model import CardInfo, parse_entries
 from .tasks import FnTask, Outcome, Task, TaskError, failure
@@ -545,7 +545,8 @@ def make_read_settings(st, g, paths):
         op.say("Checking the card")
         yield from check_guard(st, g, write=False)
         out = {}
-        for i, p in enumerate(paths):
+        todo = list(paths)
+        for i, p in enumerate(todo):            # grows: a network index adds the files it lists
             op.say(f"Reading {p}")
             tmp = st.temp_path(f"settings-{i}")
             o = yield Try(st.env.task(tool.build("cat", g.target, p, tmp), "Reading"))
@@ -559,13 +560,16 @@ def make_read_settings(st, g, paths):
             finally:
                 if not st.env.demo and os.path.lexists(tmp):
                     os.unlink(tmp)
+            if p == netcnf.INDEX and out.get(p):
+                todo += [q for q in netcnf.listed(out[p]) if q not in todo]
         return {"files": out}
     return Operation(f"Read the settings on {g.label}", "settings_read", body, [g.key])
 
 
 def make_write_settings(st, g, writes):
     """writes: [(path, new bytes, bytes as read or None)]. Each file is only replaced if it still holds
-    what was read, and is written whole under a temporary name first."""
+    what was read, and is written whole under a temporary name first. A path ending in "/" is a whole new
+    folder: its data is a .psu, imported (never over a folder that is there)."""
     def body(op):
         op.say("Checking the card")
         yield from check_guard(st, g)
@@ -573,8 +577,17 @@ def make_write_settings(st, g, writes):
         for i, (path, data, old) in enumerate(writes):
             pre = safety(st, g)         # PS1 cards and emulators: a verified backup before each write
             op.say(f"Writing {path} ({i + 1} of {len(writes)})")
-            tmp = st.temp_path(f"put-{i}")
+            tmp = st.temp_path(f"put-{i}" + (".psu" if path.endswith("/") else ""))
             _spill(st, tmp, data)
+            if path.endswith("/"):
+                o = yield Try(t_import(st, g, tmp, None, False))
+                if not st.env.demo and os.path.lexists(tmp):
+                    os.unlink(tmp)
+                touched(st, g, o)
+                results.append((path, "ok" if o.ok else o.code, o.text))
+                if not o.ok:
+                    break
+                continue
             expect = hashlib.sha256(old).hexdigest() if old is not None else "none"
             o = yield Try(st.env.task(tool.build("put", g.target, path, tmp, confirm_id=confirm_of(g),
                                                  pre_backup=pre,
@@ -703,6 +716,90 @@ def make_export(st, g, outs):
                 break
         return {**_summary(results), "paths": [o for _, o in outs]}
     return Operation(f"Export from {g.label}", "export", body, [g.key])
+
+
+def native_save(path, ps1):
+    """False only for a save in another tool's format (.max .cbs .xps .sps .psv), which is converted first.
+    Anything else goes to the usual import, which says at once what is wrong with it."""
+    from .formats import saves
+    with open(path, "rb") as f:
+        return saves.detect(f.read(0x100)) not in ("max", "cbs", "xps", "psv")
+
+
+def make_convert_saves(st, dev_key, paths, ps1):
+    """Save files in other formats (.max .cbs .xps .sps .psv) turned into what the card takes (.psu, or .mcs for
+    PS1), in the app's temp folder. Nothing is written to a card. The result: paths (converted or as they were),
+    notes, and the files that could not be read."""
+    from .formats import psu as _psu, saves
+
+    def work(ctx):
+        out, notes, bad = [], [], []
+        for i, p in enumerate(paths):
+            ctx.check()
+            ctx.progress("read", i, len(paths), True)
+            name = os.path.basename(p)
+            try:
+                if native_save(p, ps1):     # the app's own formats go to the usual import as they are
+                    out.append(p)
+                    continue
+                with open(p, "rb") as f:
+                    data = f.read(_psu.MAX_SIZE + 1)
+                if len(data) > _psu.MAX_SIZE:
+                    raise saves.FormatError("The file is larger than any save.")
+                got = saves.load(data)
+                if (got.system == "ps1") != ps1:
+                    raise saves.FormatError("This is a PS1 save: it goes on a PS1 card." if got.system == "ps1"
+                                            else "This is a PS2 save: it goes on a PS2 card.")
+                if got.kind in ("psu", "mcs"):
+                    out.append(p)
+                    continue
+                tmp = st.temp_path(f"convert-{i}" + (".mcs" if ps1 else ".psu"))
+                with open(tmp, "wb") as f:
+                    f.write(got.save if ps1 else _psu.build(got.save))
+                out.append(tmp)
+                if got.note == "invalid":
+                    notes.append((name, "Its PS3 signature does not match: it was changed after the PS3 made it. "
+                                        "Imported as it is."))
+            except (OSError, ValueError) as e:
+                bad.append((name, str(e)))
+        return {"paths": out, "notes": notes, "bad": bad, "dev": dev_key}
+
+    def body(op):
+        op.say("Reading save files")
+        d = yield FnTask("Reading save files", work)
+        return d
+    return Operation("Read save files", "save_convert", body, [])
+
+
+def make_export_psv(st, g, outs, ps1):
+    """outs: [(save name, output path)]: each save exported as usual, then written as a signed PS3 save (.psv)."""
+    from .formats import psu as _psu, saves
+
+    def body(op):
+        op.say("Checking the card")
+        if not (is_hw_name(g.key) and not g.mount and not g.card_id):
+            yield from check_guard(st, g, write=False)
+        results = []
+        for i, (n, out) in enumerate(outs):
+            op.say(f"Exporting {clean(n)} ({i + 1} of {len(outs)})")
+            tmp = st.temp_path(f"psv-{i}" + (".mcs" if ps1 else ".psu"))
+            o = yield Try(t_export(st, g, n, tmp))
+            if o.ok:
+                def conv(ctx, tmp=tmp, out=out):
+                    with open(tmp, "rb") as f:
+                        data = f.read()
+                    psv = saves.write_psv_ps1(data)[0] if ps1 else saves.write_psv(_psu.parse(data))
+                    with open(out, "xb") as f:
+                        f.write(psv)
+                    return {}
+                o = yield Try(FnTask("Writing the PS3 save", conv))
+            if not st.env.demo and os.path.lexists(tmp):
+                os.unlink(tmp)
+            results.append((n, "ok" if o.ok else o.code, o.text))
+            if not o.ok and o.code in FATAL:
+                break
+        return {**_summary(results), "paths": [o for _, o in outs]}
+    return Operation(f"Export for PS3 from {g.label}", "export", body, [g.key])
 
 
 def make_import(st, g, items):

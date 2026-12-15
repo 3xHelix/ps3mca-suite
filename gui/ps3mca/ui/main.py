@@ -9,7 +9,7 @@ from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence, QPain
 from PySide6.QtWidgets import QAbstractButton, QMainWindow, QMenu, QSizePolicy, QStackedWidget, QWidget
 
 from .. import APP_NAME, APP_VERSION, guard, ops, plat
-from ..util import clean, fmt_kb, host_filename, short_path, stamp, unique_path
+from ..util import SAVE_EXTS, clean, fmt_kb, host_filename, short_path, stamp, unique_path
 from . import icons
 from .contents import ContentsTab
 from .details import DetailsTab
@@ -239,6 +239,8 @@ class MainWindow(QMainWindow):
         m = bar.addMenu("&Saves")
         act(m, "import", "Import Save…", self.import_dialog, "Ctrl+I", "import")
         act(m, "export", "Export Save…", self.export_dialog, "Ctrl+E", "export")
+        act(m, "export_psv", "Export for PS3 (.psv)…", lambda: self.export_dialog(psv=True), None, "export",
+            "A signed save a PS3 imports from USB:/PS3/EXPORT/PSV")
         m.addSeparator()
         act(m, "copy", "Copy To…", lambda: self.copy_dialog(False), "Ctrl+Shift+D", "copy")
         act(m, "move", "Move To…", lambda: self.copy_dialog(True), "Ctrl+Shift+M", "move")
@@ -325,6 +327,7 @@ class MainWindow(QMainWindow):
         fixed = d.info.why_readonly if d and d.info else ""
         writable = mount_rw or fixed if m else fixed or ("" if d and not d.is_hw else write)
         en("export", none or wait or sel or bad or ready)
+        en("export_psv", none or wait or sel or bad or ready)
         en("copy", none or wait or sel or bad or ready)
         en("move", none or wait or sel or bad or ready or writable)
         en("delete", none or wait or sel or bad or ready or writable)
@@ -640,6 +643,8 @@ class MainWindow(QMainWindow):
                 self.speed_result(op)
             elif op.kind == "settings_read":
                 self.ps2_settings_result(op)
+            elif op.kind == "save_convert":
+                self.convert_result(op)
             elif op.kind not in ("verify", "backup", "restore", "clone"):
                 self.toasts.add("ok", op.title, text_ or "Done.")
         elif o.code == "cancelled":
@@ -776,6 +781,18 @@ class MainWindow(QMainWindow):
         if d and d.content == "ready" and not d.ps1 and not d.mount:
             self.run(ops.make_read_settings(self.studio, d.guard(), [s.path for s in ps2schemas.SPECS]))
 
+    def convert_result(self, op):
+        r = op.outcome.data
+        if r["bad"]:
+            return self.overlay.present(MessageSheet(
+                "Cannot import", "Nothing was written.", "error",
+                [("error", clean(e, 200), clean(n, 80)) for n, e in r["bad"][:4]]))
+        for n, note in r["notes"]:
+            self.toasts.add("warn", clean(n, 60), note)
+        d = self.studio.device(r["dev"])
+        if d is not None and r["paths"]:
+            QTimer.singleShot(0, lambda: self.start_import(d, r["paths"], converted=True))
+
     def ps2_settings_result(self, op):
         from .ps2settings_ui import Ps2SettingsSheet
         d = self.studio.device(op.devices[0])
@@ -847,7 +864,7 @@ class MainWindow(QMainWindow):
         s.accepted.connect(lambda: self.run(ops.make_undelete(self.studio, g, names)))
         self.overlay.present(s)
 
-    def export_dialog(self, folder=None):
+    def export_dialog(self, folder=None, psv=False):
         d, saves = self.dev, self._sel()
         if not saves:
             return
@@ -860,18 +877,24 @@ class MainWindow(QMainWindow):
         outs, used = [], set()
         ext = ".mcs" if d.ps1 else ".psu"
         for s in saves:
-            p = unique_path(os.path.join(folder, host_filename(s.name, ext)))
+            if psv:                     # the name the PS3 looks for, which other tools use too
+                from ..formats.saves import psv_filename
+                base = psv_filename(s.name)
+                p = unique_path(os.path.join(folder, host_filename(base[:-4], ".PSV")))
+            else:
+                p = unique_path(os.path.join(folder, host_filename(s.name, ext)))
             while p in used:
-                p = os.path.splitext(p)[0] + "_" + ext
+                p = os.path.splitext(p)[0] + "_" + (".PSV" if psv else ext)
             used.add(p)
             outs.append((s.name, p))
-        self.run(ops.make_export(self.studio, g, outs))
+        self.run(ops.make_export_psv(self.studio, g, outs, d.ps1) if psv else ops.make_export(self.studio, g, outs))
 
     def import_dialog(self, paths=None):
         d = self.dev
         if paths is None:
             paths = pick_open(self, "Import saves", self.settings.path_of("backup_dir"),
-                              ("PS1 saves (*.mcs *.mcx *.psx)" if d.ps1 else "PS2 saves (*.psu)") + ";;All files (*)", many=True)
+                              ("PS1 saves (*.mcs *.mcx *.psx *.psv)" if d.ps1 else
+                               "PS2 saves (*.psu *.max *.cbs *.xps *.sps *.psv)") + ";;All files (*)", many=True)
         if paths:
             self.start_import(d, paths)
 
@@ -890,9 +913,18 @@ class MainWindow(QMainWindow):
             return s.name, sum((len(x[1]) + 1023) // 1024 + 1 for x in s.files) + 2
         raise ValueError("no PSU module")
 
-    def start_import(self, d, paths):
+    def start_import(self, d, paths, converted=False):
         if self.overlay.active or self.studio.busy or d is None:
             return
+        if not converted:
+            try:
+                other = [p for p in paths if not ops.native_save(p, d.ps1)]
+            except OSError as e:
+                return self.overlay.present(MessageSheet("Cannot import", "Nothing was written.", "error",
+                                                         [("error", clean(str(e), 200), "")]))
+            if other:                   # .max .cbs .xps .sps .psv: turned into .psu / .mcs first, off the UI thread
+                self.run(ops.make_convert_saves(self.studio, d.key, list(paths), d.ps1))
+                return
         items, bad = [], []
         for p in paths:
             try:
@@ -1027,7 +1059,7 @@ class MainWindow(QMainWindow):
     def drop_files(self, paths, dst=None):
         if self.overlay.active:
             return
-        psu = [p for p in paths if p.lower().endswith((".psu", ".mcs"))]
+        psu = [p for p in paths if p.lower().endswith(SAVE_EXTS)]
         for p in paths:
             if p not in psu and os.path.isfile(p):
                 self.open_path(p)

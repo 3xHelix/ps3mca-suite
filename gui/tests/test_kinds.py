@@ -76,7 +76,7 @@ class Kinds(Case):
         self.assertEqual(t(maker="mmce", mmce="bridge"), "MemCard Pro2 acting as the adaptor")
         self.assertTrue(CardInfo({"system": "ps2", "maker": "mmce", "mmce": "bridge"}).pro2)
         self.assertFalse(CardInfo({"system": "ps2", "maker": "mmce", "mmce": "0103"}).pro2)
-        self.assertIn("Sony adaptor", CardInfo({"system": "ps2", "maker": "mmce", "mmce": "bridge", "readonly": True}).why_readonly)
+        self.assertIn("plugged in as the adaptor", CardInfo({"system": "ps2", "maker": "mmce", "mmce": "bridge", "readonly": True}).why_readonly)
         self.assertEqual(t(maker="third-party"), "Third-party card")
         self.assertEqual(t(maker="<b>"), "")
         self.assertEqual(t(), "")

@@ -6,7 +6,7 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QLinearGradient, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
-from ..util import fmt_kb
+from ..util import SAVE_EXTS, fmt_kb
 from . import icons
 from .theme import ALIGN_L, T
 from .widgets import AA, Button, badge_color, capacity_color, caption, focus_ring, glow_rect, hbox, \
@@ -217,7 +217,7 @@ class SlotTile(QWidget):
 
     def dragEnterEvent(self, e):
         m = e.mimeData()
-        if m.hasFormat(MIME) or any(u.toLocalFile().lower().endswith((".psu", ".mcs")) for u in m.urls()):
+        if m.hasFormat(MIME) or any(u.toLocalFile().lower().endswith(SAVE_EXTS) for u in m.urls()):
             self.drop_hot = True
             self.update()
             e.acceptProposedAction()

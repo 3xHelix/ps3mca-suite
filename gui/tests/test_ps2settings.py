@@ -10,10 +10,9 @@ from ps3mca.ui.overlay import ConfirmSheet
 from ps3mca.ui.ps2settings_ui import Ps2SettingsSheet, ProfileSheet
 
 
-class Editor(Case):
-    def before(self):
-        self.world.store("hw", virtual.VCard(ID_A, saves={**virtual.demo_saves(["BASLUS-29001AURORA"]),
-                                                          **virtual.demo_homebrew()}))
+class EditorBase(Case):
+    """Opening the editor and saving from it; no tests of its own."""
+
 
     def card_now(self):
         return self.world.load("hw")
@@ -51,6 +50,12 @@ class Editor(Case):
         c.b_ok.click()
         self.assertTrue(self.finish().ok, self.studio.history[0].outcome)
         return txt
+
+
+class Editor(EditorBase):
+    def before(self):
+        self.world.store("hw", virtual.VCard(ID_A, saves={**virtual.demo_saves(["BASLUS-29001AURORA"]),
+                                                          **virtual.demo_homebrew()}))
 
     def test_reads_and_recognises_the_opl_build(self):
         s = self.open()

@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass, field as dfield
 
+from .netcnf import PHY
 from .ps2conf import Field
 
 
@@ -24,14 +25,21 @@ class Spec:
     missing_note: str = ""
     new_file: bytes = b""
     hidden_prefix: tuple = ()     # like hidden, by name prefix
-    codec: str = "kv"             # kv | ipconfig
+    codec: str = "kv"             # kv | ipconfig | netcnf (a whole folder: the files arrive as a dict)
     variants: object = None       # fn(conf) -> (variant id or None, description)
     dynamic: object = None        # fn(conf) -> extra fields that depend on the file (numbered items)
     check: object = None          # fn(new bytes, old bytes) -> problems that block saving
 
     def parse(self, data):
         from .ps2conf import ConfFile, IpconfigFile
+        if self.codec == "netcnf":
+            from .netcnf import NetConfig
+            return NetConfig.from_card(data)[0]
         return IpconfigFile(data) if self.codec == "ipconfig" else ConfFile(data, self.sep)
+
+    @property
+    def folder(self):
+        return self.path.split("/")[0]
 
     def is_hidden(self, key):
         return key in self.hidden or any(key.startswith(p) for p in self.hidden_prefix)
@@ -362,3 +370,37 @@ SPECS.insert(3, Spec(
                "third choices without a second one.", "FMCB_CFG")],
     save_notes=[("info", "Takes effect at the next power-on.", "FreeMcBoot")],
     missing_note="FreeMcBoot is not installed on this card, or keeps its settings elsewhere."))
+
+
+# --- the PS2's own network settings: BWNETCNF ("Your Network Configuration"), see netcnf.py --------------
+
+def _net_variant(conf):
+    t = getattr(conf, "type", "")
+    return ("ppp" if t == "ppp" or (conf.get("auth_name") is not None) else "eth"), ""
+
+
+_IP_HELP = "Used only with a manual address."
+SPECS.append(Spec(
+    "BWNETCNF/BWNETCNF", "PS2 network", "Your Network Configuration", "transfer",
+    "The network settings the PS2 itself keeps, made by Sony's network setup disc and used by online games. They "
+    "are scrambled with the PS2's own ID, so only the PS2 that made them can read them; the app learns how from "
+    "this card and keeps that on this computer, to set up the same PS2 on other cards.",
+    codec="netcnf", variants=_net_variant,
+    fields=[
+        Field("name", "Name", "text", "Connection", "As the PS2 lists it.", maxlen=32, required=True, ascii=True),
+        Field("dhcp", "Address", "choice", "Connection", choices=[("1", "Automatic (DHCP)"), ("0", "Manual")]),
+        Field("address", "IP address", "ip_opt", "Connection", _IP_HELP),
+        Field("netmask", "Netmask", "ip_opt", "Connection", _IP_HELP),
+        Field("gateway", "Gateway", "ip_opt", "Connection", _IP_HELP + " Usually the router's address."),
+        Field("dns1", "DNS 1", "ip_opt", "Connection", "Empty: the one the router gives (with an automatic "
+              "address). Online-revival servers are usually reached through their own DNS server."),
+        Field("dns2", "DNS 2", "ip_opt", "Connection", "Empty: none."),
+        Field("auth_name", "PPPoE user name", "text", "Connection", maxlen=127, ascii=True, only=("ppp",)),
+        Field("auth_key", "PPPoE password", "secret", "Connection", "Kept as plain text inside the PS2's file.",
+              maxlen=127, ascii=True, only=("ppp",)),
+        Field("phy_config", "Link speed", "choice", "Network Adaptor", choices=PHY),
+    ],
+    per_card=("address", "name"),
+    missing_note="Set the network up once with the PS2 (its network startup disc), or open a card that has this "
+                 "PS2's network settings here once: the app then learns how to create them for that PS2.",
+    save_notes=[("info", "Only the PS2 these settings were made for can read them.", "PS2 network")]))

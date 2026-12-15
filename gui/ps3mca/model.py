@@ -80,8 +80,8 @@ class CardInfo:
             return ("This card's filesystem is laid out in blocks of a different size than the card erases, "
                     "so it can only be read.")
         if self.maker == "mmce" and self.mmce == "bridge":
-            return ("This emulator is plugged in as the adaptor itself. Writing that way has not been tested, "
-                    "so it can only be read. To write to it, put it in a Sony adaptor.")
+            return ("This emulator is plugged in as the adaptor itself, and its card is not a standard 8 MB card, "
+                    "so it can only be read.")
         if self.maker == "mmce":
             return "This emulator has an unusual size or no login, so it can only be read."
         return "Cards that cannot be identified can only be read."

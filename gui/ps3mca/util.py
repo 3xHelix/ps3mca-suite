@@ -165,3 +165,7 @@ def unique_path(path):
         if not os.path.lexists(p):
             return p
     raise OSError("no free file name")
+
+
+# Save files a card can import (by drop); the format is then told by the content.
+SAVE_EXTS = (".psu", ".mcs", ".max", ".cbs", ".xps", ".sps", ".psv")

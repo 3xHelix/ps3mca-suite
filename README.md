@@ -19,7 +19,9 @@ It is made of three programs:
 ## What it can do
 
 - **Back up and restore** whole cards, check them, and compare a card with a backup
-- **Copy, move, import and export saves** (`.psu` for PS2, `.mcs` for PS1), including between two cards side by side
+- **Copy, move, import and export saves** (`.psu` for PS2, `.mcs` for PS1), including between two cards side by side;
+  import also reads Action Replay Max (`.max`), CodeBreaker (`.cbs`), X-Port/SharkPort (`.xps`, `.sps`) and PS3
+  exports (`.psv`), and **Export for PS3** writes a signed `.psv` a PS3 imports
 - **Format** cards, and recover badly damaged ones as a last resort
 - **Install FreeMcBoot** from the PC. The card signs its own boot files, as the official installer does
 - **PS1 cards**: everything above except FreeMcBoot, plus recovering deleted saves
@@ -172,7 +174,7 @@ Plug in the adaptor, insert a card, and the app reads it. From there:
 |---|---|
 | Back up or restore a whole card | **Backup** / **Restore** in the toolbar |
 | Copy saves between two cards | **Transfer** (top right), then drag saves across |
-| Import or export a save | The **Saves** menu, or drop `.psu` / `.mcs` files on the window |
+| Import or export a save | The **Saves** menu, or drop save files (`.psu` `.mcs` `.max` `.cbs` `.xps` `.sps` `.psv`) on the window |
 | Check a card for problems | **Tools → Check Card** |
 | Install FreeMcBoot | **Tools → FreeMcBoot…** |
 | Work on a MemCard PRO2's SD card | **File → Open MemCard PRO2 SD Card…** |

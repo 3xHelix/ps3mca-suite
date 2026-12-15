@@ -6,7 +6,7 @@ import os
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLineEdit, QStackedWidget, QWidget
 
-from .. import ops, ps2schemas
+from .. import netcnf, ops, ps2schemas
 from ..ps2conf import ConfError
 from ..settings import data_dir
 from ..util import clean
@@ -18,6 +18,20 @@ from .widgets import Button, Callout, Combo, Divider, Toggle, hbox, holder, text
 
 def profiles_dir():
     return os.path.join(data_dir(), "profiles")
+
+
+def consoles():
+    """PS2 consoles whose network settings the app has learned (netcnf.py), on this computer only."""
+    return netcnf.Consoles(os.path.join(data_dir(), "netcnf"))
+
+
+def _gather(spec, files):
+    """What a page parses: one file's bytes, or for a whole folder (the PS2's network settings) its files."""
+    if spec.codec != "netcnf":
+        return files.get(spec.path)
+    if not files.get(spec.path):
+        return None
+    return {p: b for p, b in files.items() if p.startswith(spec.folder + "/") and b is not None}
 
 
 class _Input:
@@ -85,14 +99,27 @@ class _Input:
 class _Page:
     def __init__(self, sheet, spec, data, folder_there):
         self.spec, self.sheet = spec, sheet
-        self.conf = spec.parse(data) if data is not None else None
-        self.create = None
+        self.create = self.console = None
         self.inputs = {}
         self.extra = {}
         lay = vbox(spacing=18, margins=(4, 4, 10, 4))
         lay.addWidget(text(spec.title, 17, 700))
         lay.addWidget(text(spec.about, 12, role="muted", wrap=True))
-        if self.conf is None:
+        try:
+            self.conf = spec.parse(data) if data is not None else None
+        except ConfError as e:
+            self.conf = None
+            lay.addWidget(Callout("warn", f"{e} Nothing here is changed.", "Cannot be read"))
+            lay.addStretch(1)
+            self.widget = scroll(holder(lay))
+            return
+        if self.conf is not None and spec.codec == "netcnf" and self.conf.count > 1:
+            lay.addWidget(Callout("info", f"This card has {self.conf.count} network configurations; the first, "
+                                  f"{clean(self.conf.combo_name, 40)}, is shown.", "Several configurations"))
+        known = consoles().load() if spec.codec == "netcnf" and self.conf is None else []
+        if self.conf is None and spec.codec == "netcnf" and known and not folder_there:
+            self._offer_net(lay, known)
+        elif self.conf is None:
             if folder_there and spec.can_create:
                 self.create = Toggle(f"Create {spec.path} on this card", False)
                 lay.addWidget(Callout("info", f"{spec.path} is not on this card. {spec.create_note}", "Not set up yet"))
@@ -104,7 +131,7 @@ class _Page:
                 lay.addStretch(1)
                 self.widget = scroll(holder(lay))
                 return
-        conf = self.conf or spec.parse(b"")
+        conf = self.conf or self._new_net() or spec.parse(b"")
         self.variant, about = spec.variant(conf if self.conf is not None else None)
         if about:
             lay.addWidget(Callout("info" if self.variant else "warn", about, "Version"))
@@ -130,22 +157,55 @@ class _Page:
         lay.addStretch(1)
         self.widget = scroll(holder(lay))
 
+    def _offer_net(self, lay, known):
+        self.create = Toggle(f"Create the PS2's network settings on this card", False)
+        self.console = Combo()
+        for c in known:
+            self.console.addItem(c["label"], c["key"])
+        lay.addWidget(Callout("info", "This card has none. The app can make them for a PS2 it has learned from "
+                              "another card: only that PS2 can read them. They start with an automatic address and "
+                              "the Sony Network Adaptor; change anything below first.", "Not set up yet"))
+        lay.addLayout(hbox(self.create, None))
+        lay.addLayout(field("For this PS2", "Learned from a card that held its settings.", self.console))
+
+    def _new_net(self):
+        if self.console is None:
+            return None
+        key = netcnf.key_from_text(self.console.currentData())
+        return netcnf.NetConfig.blank(key, consoles().icons()) if key else None
+
     def apply(self):
         """(ConfFile with the edits, [(key, old, new)], errors) or None when nothing applies."""
         if self.conf is None and not (self.create and self.create.isChecked()):
             return None
-        conf = self.spec.parse(self.conf.to_bytes() if self.conf else self.spec.template())
-        if self.conf is None:
+        if self.spec.codec == "netcnf":
+            conf = self.conf.copy() if self.conf is not None else self._new_net()
+            if conf is None:
+                return None, ["The PS2 to make them for is not known."]
+            if self.conf is None and consoles().icons() is None:
+                return conf, ["The folder's icons have not been seen yet: open a card that has this PS2's network "
+                              "settings once."]
+        else:
+            conf = self.spec.parse(self.conf.to_bytes() if self.conf else self.spec.template())
+        if self.conf is None and self.spec.codec != "netcnf":
             conf.original = b""
-        errs = []
+        errs, dns = [], {}
         for k, inp in self.inputs.items():
             try:
                 v = inp.value()
+                if v is None:
+                    continue
+                if k in ("dns1", "dns2") and hasattr(conf, "set_dns"):
+                    dns[k] = v          # both together, below
+                else:
+                    conf.set(k, v)
+            except ConfError as e:      # what the file cannot hold (a comma in a name, say)
+                errs.append(str(e))
+        if dns:
+            try:
+                conf.set_dns(dns.get("dns1", conf.get("dns1", "")), dns.get("dns2", conf.get("dns2", "")))
             except ConfError as e:
                 errs.append(str(e))
-                continue
-            if v is not None:
-                conf.set(k, v)
         for k, (e, v) in self.extra.items():
             new = e.text().strip()
             if new != v:
@@ -175,7 +235,9 @@ class Ps2SettingsSheet(Sheet):
         stack, nav = QStackedWidget(), vbox(spacing=4)
         self.nav = []
         for i, spec in enumerate(ps2schemas.SPECS):
-            pg = _Page(self, spec, files.get(spec.path), spec.path.split("/")[0] in folders)
+            pg = _Page(self, spec, _gather(spec, files), spec.folder in folders)
+            if spec.codec == "netcnf" and pg.conf is not None and pg.conf.key is not None:
+                self._learn(pg.conf, files, dev)
             self.pages.append(pg)
             b = NavButton(spec.nav, spec.icon)
             b.clicked.connect(lambda _=False, i=i: stack.setCurrentIndex(i))
@@ -196,6 +258,13 @@ class Ps2SettingsSheet(Sheet):
         self.b_review = self.add_button(Button("Review changes…", None, "primary"), self.review)
         self.focus_first = self.nav[0]
 
+    @staticmethod
+    def _learn(conf, files, dev):
+        """Remember how this PS2 scrambles its settings, and the folder's icons, to create them on other cards."""
+        c = consoles()
+        c.remember(conf.key, f"PS2 {netcnf.console_tag(conf.key)}, settings first seen on {clean(dev.name, 30)}")
+        c.keep_icons(files)
+
     # -- saving -------------------------------------------------------------------------------
     def collect(self):
         out, errs = [], []
@@ -205,8 +274,10 @@ class Ps2SettingsSheet(Sheet):
                 continue
             conf, e = r
             errs += [f"{pg.spec.nav}: {x}" for x in e]
-            if conf.changed:
-                errs += [f"{pg.spec.nav}: {x}" for x in pg.spec.problems(conf.to_bytes(), pg.conf.original if pg.conf else b"")]
+            if conf is not None and conf.changed:
+                found = conf.problems() if hasattr(conf, "problems") else \
+                    pg.spec.problems(conf.to_bytes(), pg.conf.original if pg.conf else b"")
+                errs += [f"{pg.spec.nav}: {x}" for x in found]
                 out.append((pg, conf))
         return out, errs
 
@@ -221,7 +292,8 @@ class Ps2SettingsSheet(Sheet):
         rows, notes = [], []
         for pg, conf in todo:
             ch = conf.changes()
-            rows.append((pg.spec.nav, pg.spec.path))
+            rows.append((pg.spec.nav, f"{pg.spec.folder} (a new save)" if getattr(conf, "new", False) else
+                         pg.spec.folder if pg.spec.codec == "netcnf" else pg.spec.path))
             for k, old, new in ch[:12]:
                 inp = pg.inputs.get(k)
                 f = inp.f if inp else None
@@ -248,7 +320,12 @@ class Ps2SettingsSheet(Sheet):
         self.main.overlay.present(s)
 
     def _save(self, todo):
-        writes = [(pg.spec.path, conf.to_bytes(), pg.conf.original if pg.conf else None) for pg, conf in todo]
+        writes = []
+        for pg, conf in todo:
+            if pg.spec.codec == "netcnf":
+                writes += [(pg.spec.folder + "/", conf.psu(), None)] if conf.new else conf.file_writes()
+            else:
+                writes.append((pg.spec.path, conf.to_bytes(), pg.conf.original if pg.conf else None))
         self.close_now()
         self.main.run(ops.make_write_settings(self.main.studio, self.guard, writes))
 

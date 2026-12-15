@@ -436,16 +436,21 @@ def t_hw_basic():
               ["backup", "fakehw", tmp(), "--format", "raw"], ["verify", "fakehw", _cards["c"]], ["verify", _cards["c"], "fakehw"], ["copy", "fakehw", "OLD", mkimg()]):
         r = h.run(*a, confirm=None); ok("hw read-only " + a[0], r.res and r.ops == 0 and sha(h.img) == h0, r.out[-300:])
     o = tmp(); h.run("backup", "fakehw", o); ok("hw backup keeps spare bytes", sha(o) == h0)
+    o2 = tmp(); r = h.run("backup", "fakehw", o2, short=1, confirm=None)
+    ok("card that reads 128 bytes at most: same backup", r.res and sha(o2) == h0 and "128-byte pieces" in r.err, r.err[-300:])
     for st, code in (("none", "no_card"), ("nocard", "no_card"), ("busy", "busy"), ("noauth", "auth"), ("notready", "not_ready"),
                      ("mute", "not_ready")):
         r = h.run("info", "fakehw", state=st); ok("hw state " + st, r.code == code, r.out)
     r = h.run("info", "fakehw", state="notready"); ok("not ready: no card command, only wake-up reads (PS1 check, open)", r.unanswered == 2, r.unanswered)
     ok("mute: gives up after two unanswered commands", h.run("info", "fakehw", state="mute").unanswered == 2)
     r = h.run("info", "fakehw", state="pro2", kind="third", confirm=None); i = r.res or {}
-    ok("pro2 as adaptor: woken and read", (i.get("maker"), i.get("mmce"), i.get("volatile"), i.get("readonly")) == ("mmce", "bridge", True, True)
+    ok("pro2 as adaptor: woken and read", (i.get("maker"), i.get("mmce"), i.get("volatile"), i.get("readonly")) == ("mmce", "bridge", True, False)
        and r.ops == 0, r.out[-300:] + r.err[-500:])
     r = h.run("ls", "fakehw", state="pro2", kind="third", confirm=None); ok("pro2 as adaptor: ls", r.res is not None and r.ops == 0, r.out[-300:])
-    ok("pro2 as adaptor: refuses writes", h.run("rm", "fakehw", "OLD", state="pro2", kind="third").code in ("readonly", "confirm"))
+    w = h.copy(); r = w.run("rm", "fakehw", "OLD", "--pre-backup", tmp(), state="pro2", kind="third", confirm=i.get("card_id"))
+    ok("pro2 as adaptor: writes", r.res and r.ops > 0 and good("check", w.img)["error_count"] == 0 and "OLD" not in str(good("ls", w.img)), r.out[-300:] + r.err[-300:]); w.drop()
+    kf = tmp(); wr(kf, bytes(5000)); r = h.run("sign", "fakehw", kf, tmp(), state="pro2", kind="third", confirm=i.get("card_id"))
+    ok("pro2 as adaptor: no signing", r.code == "unsupported" and "plugged in as the adaptor" in r.out + r.err and r.ops == 0, r.out[-300:])
     o1, o2 = tmp(), tmp(); r1 = h.run("backup", "fakehw", o1, kind="third", confirm=None); r2 = h.run("backup", "fakehw", o2, state="pro2", kind="third", confirm=None)
     ok("pro2 as adaptor: backup equals one through the Sony adaptor", r1.res and r2.res and sha(o1) == sha(o2) and r2.unanswered <= 2, (r2.out[-300:], r2.unanswered))
     ok("pro2 as adaptor: backup has the card's spare bytes", sha(o2) == sha(h.img))

@@ -165,6 +165,8 @@ typedef struct {
     int                    silent;       /* requests in a row that got no reply at all */
     int                    tmo;          /* reply timeout in ms for the next requests, 0: default */
     int                    bridge;       /* the adaptor is itself a card emulator; see wake() */
+    int                    short_reads;  /* a long read failed: 128-byte pieces from then on */
+    uint32_t               blank_jb;     /* bridge: 1 + a journal block blanked by us and not written since */
 
     atomic_int             removed;      /* latched by any removal evidence */
     atomic_int             stop;
@@ -634,6 +636,26 @@ static int bridge_read(ps3mca_ctx_t *mc, uint32_t page, uint8_t *data, uint8_t *
     return 0;
 }
 
+/* One page by AA 57, as Sony's PS3 library writes (AA 57 03 <page LE32> <528 bytes> 55 2B; the
+ * frame is from the library's code, see sd2psXtd's MCA notes). Measured on a MemCard PRO2,
+ * 2026-12-04: 55 5A in about 1.2 ms; the page reads back as written; it overwrites without an
+ * erase; and it keeps the error-check bytes it computes itself, not the ones sent. */
+static int bridge_write(ps3mca_ctx_t *mc, uint32_t page, const uint8_t *data, const uint8_t *spare)
+{
+    uint8_t q[3 + 4 + MC_PAGE_SIZE + SPARE_SIZE + 2] = { 0xaa, 0x57, 0x03 }, a[64];
+    int n = 0;
+
+    w32(&q[3], page);
+    memcpy(q + 7, data, MC_PAGE_SIZE);
+    memcpy(q + 7 + MC_PAGE_SIZE, spare, SPARE_SIZE);
+    q[sizeof(q) - 2] = 0x55;
+    q[sizeof(q) - 1] = 0x2b;
+    if (libusb_bulk_transfer(mc->dev, PS3MCA_EP_OUT, q, sizeof(q), &n, 2000) != 0 || n != (int)sizeof(q) ||
+        libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN, a, sizeof(a), &n, 3000) != 0)
+        return -EIO;
+    return n == 2 && a[0] == 0x55 && a[1] == 0x5a ? 0 : -EIO;
+}
+
 /* The page count for an emulator acting as the adaptor: GetSpecs gave 64 on an 8 MB PRO2 card,
  * apparently megabits. The superblock decides when there is one. 0, or -1 if unknown. */
 static int bridge_size(ps3mca_ctx_t *mc)
@@ -656,11 +678,62 @@ static int bridge_size(ps3mca_ctx_t *mc)
            !(mc->page_count & (mc->page_count - 1)) ? 0 : -1;
 }
 
+/* A page and its spare bytes, 528 bytes, in three pieces of 176 instead of 4 x 128 + 16: two
+ * request/answer pairs fewer. Measured on a Sony card in the Sony adaptor, 2026-12-05: 5.41 ms a
+ * page instead of 5.98 (a full 8 MB backup 89 s instead of 98), the same bytes. Each request takes
+ * one at a time (several queued confuse the adaptor), and one costs ~0.2 ms besides ~8 us a byte,
+ * the card's own link. 176 + 6 is near the most a frame's length byte holds. Only cards that answer
+ * like Sony's, the only ones measured; any failure falls back to 128-byte pieces for good. */
+#define LONG_PIECE 176
+static int page_read_long(ps3mca_ctx_t *mc, uint32_t page, uint8_t *data, uint8_t *spare)
+{
+    uint8_t all[MC_PAGE_SIZE + SPARE_SIZE], cmd[LONG_PIECE + 6], resp[LONG_PIECE + 16];
+    int rlen = 0, r;
+
+    memset(cmd, 0, sizeof(cmd));
+    cmd[0] = 0x81;
+    cmd[1] = SC_READ_PAGE_INIT;
+    w32(&cmd[2], page);
+    cmd[6] = calc_edc(&cmd[2], 4);
+    if ((r = send_recv(mc, cmd, 9, resp, &rlen, sizeof(resp))) != 0)
+        return r;
+    if (rlen < 9 || resp[8] != RESP_OK_BYTE)
+        return -EIO;
+    for (int done = 0; done < (int)sizeof(all); done += LONG_PIECE) {
+        memset(cmd, 0, sizeof(cmd));
+        cmd[0] = 0x81;
+        cmd[1] = SC_READ_CHUNK;
+        cmd[2] = LONG_PIECE;
+        if ((r = send_recv(mc, cmd, LONG_PIECE + 6, resp, &rlen, sizeof(resp))) != 0)
+            return r;
+        if (rlen < LONG_PIECE + 6 || resp[LONG_PIECE + 5] != RESP_OK_BYTE ||
+            calc_edc(&resp[4], LONG_PIECE) != resp[LONG_PIECE + 4])
+            return -EIO;
+        memcpy(all + done, &resp[4], LONG_PIECE);
+    }
+    const uint8_t fin[4] = { 0x81, SC_FINALIZE };
+    if ((r = send_recv(mc, fin, sizeof(fin), resp, &rlen, sizeof(resp))) != 0)
+        return r;
+    if (rlen < 4 || resp[3] != RESP_OK_BYTE)
+        return -EIO;
+    memcpy(data, all, MC_PAGE_SIZE);
+    memcpy(spare, all + MC_PAGE_SIZE, SPARE_SIZE);
+    return 0;
+}
+
 static int page_data_read(ps3mca_ctx_t *mc, uint32_t page_num,
                           uint8_t *data_buf, uint8_t *ecc_buf)
 {
     if (mc->bridge)
         return bridge_read(mc, page_num, data_buf, ecc_buf);
+    if (!mc->short_reads && (mc->card_flags & CF_USE_ECC) && mc->page_size == MC_PAGE_SIZE &&
+        strcmp(mc->maker, "sony") == 0) {
+        int r = page_read_long(mc, page_num, data_buf, ecc_buf);
+        if (r == 0 || r == -ECANCELED || atomic_load(&mc->removed))
+            return r;
+        mc->short_reads = 1;
+        fprintf(stderr, "[ps3mca] long reads failed on page %u; reading in 128-byte pieces\n", page_num);
+    }
 
     int count = mc->page_size / CHUNK_SIZE;
     int sparesize = mc->page_size >> 5;  /* page_size / 32 */
@@ -763,6 +836,14 @@ static int page_data_write(ps3mca_ctx_t *mc, uint32_t page_num,
         return -EROFS;
     if (atomic_load(&mc->removed))
         return -ENODEV;
+    if (mc->bridge) {
+        if (mc->blank_jb && page_num / mc->block_size == mc->blank_jb - 1)
+            mc->blank_jb = 0;               /* no longer known blank, whatever is written */
+        int e = bridge_write(mc, page_num, data, spare);
+        if (e != 0)
+            fprintf(stderr, "[ps3mca] write failed, page %u\n", page_num);
+        return e;
+    }
     uint8_t cmd[134] = { 0x81, SC_WRITE_PAGE_INIT };
     w32(&cmd[2], page_num);
     cmd[6] = calc_edc(&cmd[2], 4);
@@ -802,6 +883,20 @@ static int block_erase(ps3mca_ctx_t *mc, uint32_t block)
     /* Every write starts with an erase, so this is the gate for all of them. */
     if (still_here(mc) != 0)
         return -ENODEV;
+    if (mc->bridge) {               /* no erase command there: blank pages written instead */
+        uint8_t ff[MC_PAGE_SIZE], spare[SPARE_SIZE];
+        int r = 0;
+        memset(ff, 0xff, sizeof(ff));
+        ecc_compute(ff, spare);
+        /* Last page first: a stop part way leaves page 0 as it was. For the journal block that
+         * means its two marks read (mark, blank), which the journal discards as unfinished;
+         * blanking page 0 first could leave (blank, mark), which reads as damaged. */
+        for (uint32_t i = mc->block_size; r == 0 && i-- > 0; )
+            r = page_data_write(mc, block * mc->block_size + i, ff, spare);
+        if (r != 0)
+            fprintf(stderr, "[ps3mca] erase failed, block %u\n", block);
+        return r;
+    }
     uint8_t cmd[9] = { 0x81, SC_ERASE_BLOCK };
     w32(&cmd[2], block * mc->block_size);    /* an erase block of the card's own size */
     cmd[6] = calc_edc(&cmd[2], 4);
@@ -1160,6 +1255,7 @@ static void restore_slot(ps3mca_ctx_t *mc)
 
 static int card_init(ps3mca_ctx_t *mc)
 {
+    mc->blank_jb = 0;                       /* perhaps another card: nothing known about its journal */
     /* 1. Always authenticate when we can, even if the card still has a
      * session: it tells us which card this is (see session_recover). */
     int r = card_changed(mc);
@@ -1213,9 +1309,9 @@ static int card_init(ps3mca_ctx_t *mc)
         return -ENOTSUP;
     }
 
-    /* Measured on a MemCard PRO2: standard blocks, and a switch looks like a removal. Not when
-     * the emulator is itself the adaptor: writing that way has not been tried. */
-    if (strcmp(mc->maker, "mmce") == 0 && mc->known && !mc->bridge && mc->block_size == MC_PAGES_PER_BLOCK &&
+    /* Measured on a MemCard PRO2: standard blocks, and a switch looks like a removal. Also when
+     * the emulator is itself the adaptor: pages are then written by AA 57 (bridge_write). */
+    if (strcmp(mc->maker, "mmce") == 0 && mc->known && mc->block_size == MC_PAGES_PER_BLOCK &&
         mc->page_count == 16384)
         mc->readonly = 0;
     mc->card_type = 2;  /* PS2 card */
@@ -1233,6 +1329,8 @@ static int session_recover(ps3mca_ctx_t *mc)
 {
     uint8_t junk[USBIO_BUFFER_SIZE];
     int got;
+
+    mc->blank_jb = 0;                       /* after a lost session, nothing is assumed about the card */
 
     if (!mc->known || !mc->has_card)
         return -EIO;
@@ -1301,7 +1399,8 @@ static int program_block(ps3mca_ctx_t *mc, uint32_t block, const uint8_t *data)
 {
     uint8_t spare[SPARE_SIZE], back[MC_PAGE_SIZE];
     uint32_t n = mc->block_size;
-    int r = block_erase(mc, block);
+    /* An emulator acting as the adaptor overwrites each page; erasing first would double the writes. */
+    int r = mc->bridge ? (mc->readonly ? -EROFS : still_here(mc)) : block_erase(mc, block);
 
     for (uint32_t i = 0; r == 0 && i < n; i++) {
         ecc_compute(data + i * MC_PAGE_SIZE, spare);
@@ -1355,6 +1454,22 @@ static int ps3mca_write_eblock(void *ctx, uint32_t block, const uint8_t *data, u
     return write_whole(ctx, block, data, jb1, jb2);
 }
 
+/* Erase jb2. On an emulator acting as the adaptor that is 16 page writes, so it is skipped when
+ * jb2 is still blank from our own last erase: every page write to it since, a lost session or
+ * a failed erase forgets that. Still the gate for writing (read-only, removed). */
+static int journal_clear(ps3mca_ctx_t *mc, uint32_t jb2)
+{
+    if (mc->bridge && mc->blank_jb == jb2 + 1) {
+        if (mc->readonly)
+            return -EROFS;
+        return still_here(mc) != 0 ? -ENODEV : 0;
+    }
+    int r = block_erase(mc, jb2);
+    if (r == 0 && mc->bridge)
+        mc->blank_jb = jb2 + 1;
+    return r;
+}
+
 /* One erase block of the card's size; block, jb1 and jb2 in erase blocks. */
 static int write_whole(ps3mca_ctx_t *mc, uint32_t block, const uint8_t *data, uint32_t jb1, uint32_t jb2)
 {
@@ -1385,7 +1500,7 @@ static int write_whole(ps3mca_ctx_t *mc, uint32_t block, const uint8_t *data, ui
     for (int t = 0; t < 3 && r != 0; t++) {
         if (t && session_recover(mc) != 0)
             break;
-        r = block_erase(mc, jb2);
+        r = journal_clear(mc, jb2);
         if (r == 0) r = page_data_write(mc, jb2 * mc->block_size, mark, spare);
         if (r == 0) r = program_block(mc, jb1, data);
         if (r == 0) r = page_data_write(mc, jb2 * mc->block_size + 1, mark, spare);
@@ -1404,9 +1519,9 @@ static int write_whole(ps3mca_ctx_t *mc, uint32_t block, const uint8_t *data, ui
                         "are kept in the card's journal\n", block);
         return r;
     }
-    r = block_erase(mc, jb2);
+    r = journal_clear(mc, jb2);
     if (r != 0 && session_recover(mc) == 0)
-        r = block_erase(mc, jb2);
+        r = journal_clear(mc, jb2);
     return r;
 }
 
@@ -1415,7 +1530,10 @@ static int ps3mca_recover(void *ctx, uint32_t jb1, uint32_t jb2)
 {
     (void)jb1;
     ps3mca_ctx_t *mc = ctx;
-    return mc->writable && !mc->readonly ? block_erase(mc, jb2) : -EROFS;
+    if (!mc->writable || mc->readonly)
+        return -EROFS;
+    mc->blank_jb = 0;                       /* the caller found it written: a real erase */
+    return journal_clear(mc, jb2);
 }
 
 static int ps3mca_gone(void *ctx)
@@ -1814,6 +1932,8 @@ int ps3mca_bind(mc_backend_t *b, const uint8_t *header, uint32_t *offset, uint8_
     int off = meGetContentKeyOffset(h);
     if (off < 32 || off + 32 > (int)hs)
         return -EINVAL;
+    if (mc->bridge)                 /* signing through an emulator acting as the adaptor: untried */
+        return -ENOTSUP;
     if (!mc->known || mc->readonly || still_here(mc))
         return still_here(mc) ? -ENODEV : -EACCES;
     memcpy(id, mc->id, sizeof(id));

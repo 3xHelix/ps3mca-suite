@@ -6,7 +6,7 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QLinearGradient, QPainter, QPen, QRadialGradient
 from PySide6.QtWidgets import QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
-from ..util import SAVE_EXTS, fmt_kb
+from ..util import SAVE_EXTS, fmt_bytes, fmt_kb
 from . import icons
 from .theme import ALIGN_L, T
 from .widgets import AA, Button, badge_color, capacity_color, caption, focus_ring, glow_rect, hbox, \
@@ -72,6 +72,10 @@ class SlotTile(QWidget):
             return "Used by another program"
         if d.presence == "not_ready":
             return "No card ready"
+        if d.presence == "sd":
+            m = d.msd or {}
+            size = fmt_bytes(m["bytes"]) if isinstance(m.get("bytes"), int) else ""
+            return " · ".join(x for x in ("microSD adapter", str(m.get("fs") or ""), size) if x)
         if d.ps1:
             return "PS1 memory card · 128 KB"
         if d.info and d.info.mmce == "bridge":

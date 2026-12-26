@@ -591,6 +591,10 @@ class ContentsTab(QWidget):
             self.skel.mode = "grid" if self.view == "grid" else "rows"
             return self.stack.setCurrentWidget(self.skel)
         spec = self.state_fn(d, shown, self.search.text()) if self.state_fn else None
+        if isinstance(spec, QWidget):           # a page of its own (the microSD browser)
+            if self.stack.indexOf(spec) < 0:
+                self.stack.addWidget(spec)
+            return self.stack.setCurrentWidget(spec)
         if spec:
             self.state.set(*spec)
             return self.stack.setCurrentWidget(self.state)

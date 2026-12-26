@@ -213,6 +213,8 @@ class MainWindow(QMainWindow):
         self.recent_menu = m.addMenu("Open Recent")
         self.recent_menu.aboutToShow.connect(self._fill_recent)
         act(m, "sd", "Open MemCard PRO2 SD Card…", self.open_sd, None, "card", "All its cards and channels")
+        act(m, "msd", "Browse microSD in Adaptor", self.open_msd, None, "drive",
+            "An MC2SIO or MX4SIO adapter in the Sony adaptor: small files, about 4 KB/s")
         act(m, "new", "New Blank Image…", lambda: self.overlay.present(NewImageSheet(self)), "Ctrl+N", "new")
         m.addSeparator()
         act(m, "close", "Close Image", lambda: self.close_device(self.dev), "Ctrl+W", "close")
@@ -303,7 +305,7 @@ class MainWindow(QMainWindow):
         wait = "Another operation is running" if busy else ""
         none = "Nothing is selected" if d is None else ""
         m = d.mount if d else None
-        usable = "" if d and d.usable else "No card"
+        usable = "" if d and d.usable else "A microSD adapter is in the adaptor" if d and d.presence == "sd" else "No card"
         read = readable_reason(d) if d else none
         write = writable_reason(d) if d else none
         mount_rw = "" if not (m and m.ro) else "The card is mounted read-only"
@@ -339,6 +341,10 @@ class MainWindow(QMainWindow):
            or ("Only on cards that can be written" if d.info and d.info.why_readonly else ""))
         en("speed", none or wait or ("Only for the card in the adaptor" if not d.is_hw else "") or ("Unmount it first" if m else "") or
            ("Not for PS1 cards: they always take 10 ms per sector" if d.ps1 else "") or ready)
+        sony = self.sony_adaptor()
+        en("msd", ("" if sony else "Needs the Sony adaptor") or
+           ("Remove the memory card from the adaptor and put the adapter in" if sony.usable else "") or
+           ("No microSD adapter in the adaptor" if sony.presence != "sd" else ""))
         en("compare", none or wait or read)
         en("convert", none or wait or read or ("Only images can be converted" if d.is_hw else ""))
         for k in ("open", "sd", "new", "settings", "selall", "find", "dual", "vgrid", "vtable", "fmcb", "mcp2", "keys", "about",
@@ -426,6 +432,8 @@ class MainWindow(QMainWindow):
                 return ("card", "No memory card", "Insert a PlayStation 2 memory card into the adaptor. "
                         "It is only read until you decide otherwise.",
                         [("Open image", "folder", "secondary", go("open"))])
+            if d.presence == "sd":
+                return self.msd_panel(d)
             if d.presence == "not_ready" and d.pro2_waiting:
                 return ("card", "No card ready", "The MemCard PRO2 is plugged in as the adaptor, but has no PS2 card "
                         "ready. Choose one on it, or with Manage. This window continues by itself once it is ready.",
@@ -554,6 +562,9 @@ class MainWindow(QMainWindow):
         d = self.dev
         if d and d.is_hw and self.studio.resting:
             return self.studio.end_rest()
+        if d and d.is_hw and d.presence == "sd" and not d.mount:
+            p = self.msd_panel(d)
+            return p.load(p.path, info=True) if not p.running else None
         self.studio.rescan()
         self.studio.load(d, user=True)
 
@@ -561,6 +572,26 @@ class MainWindow(QMainWindow):
     def open_dialog(self):
         for p in pick_open(self, "Open memory card images", self.settings.path_of("backup_dir"), many=True):
             self.open_path(p)
+
+    def sony_adaptor(self):
+        """The Sony adaptor (not a MemCard PRO2 acting as one), if one is plugged in."""
+        return next((d for d in self.studio.hw_devices if d.adaptor != "emulator" and not d.is_pro2 and
+                     d.presence != "no_adaptor"), None)
+
+    def msd_panel(self, d=None):
+        """The microSD browser shown in Contents for an adapter in the adaptor (made the first time)."""
+        if getattr(self, "_msd", None) is None:
+            from .msd_ui import MicroSdPanel
+            self._msd = MicroSdPanel(self)
+        if d is not None:
+            self._msd.set_device(d)
+        return self._msd
+
+    def open_msd(self):
+        d = self.sony_adaptor()
+        if d and d.presence == "sd" and not self.overlay.active:
+            self.sidebar.select(d)
+            self.show_tab(0)
 
     def open_sd(self, folder=None):
         from .sd_ui import SdSheet
@@ -631,7 +662,8 @@ class MainWindow(QMainWindow):
         self.status.set_op(None)
         o = op.outcome
         self._sync()
-        wizard = isinstance(self.overlay.top, Sheet) and getattr(self.overlay.top, "op", None) is op
+        wizard = isinstance(self.overlay.top, Sheet) and getattr(self.overlay.top, "op", None) is op or \
+            op.kind in ("sd_browse", "sd_write")       # the microSD panel says how it went
         if wizard:
             pass
         elif o.ok:

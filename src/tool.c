@@ -154,10 +154,12 @@ static mc_backend_t *opened[2];
 static struct { int fd; const char *path; } out = { -1, NULL };   /* partial file */
 
 static void p1_close_all(void);
+static void sd_close_all(void);
 
 static void close_backends(void)
 {
     p1_close_all();
+    sd_close_all();
     ps2fs_unmount();
     for (int i = 0; i < 2; i++)
         if (opened[i]) {
@@ -3213,6 +3215,7 @@ static void cmd_adaptors(char **a)
 }
 
 #include "tool_ps1.inc"
+#include "tool_sd.inc"
 
 static const struct { const char *name; int args; void (*fn)(char **); const char *help; } cmds[] = {
     { "version", 0, cmd_version, "" },
@@ -3237,6 +3240,12 @@ static const struct { const char *name; int args; void (*fn)(char **); const cha
     { "watch",   0, cmd_watch,   "[--skip PORT,...]" },
     { "adaptors", 0, cmd_adaptors, "" },
     { "icons",   2, cmd_icons,   "SRC OUTDIR [--only FILE]" },
+    { "sd-info", 1, cmd_sd_info, "SRC (hw: a microSD adapter in the adaptor, or a disk image)" },
+    { "sd-ls",   2, cmd_sd_ls,   "SRC PATH" },
+    { "sd-get",  3, cmd_sd_get,  "SRC PATH OUT" },
+    { "sd-put",  3, cmd_sd_put,  "SRC PATH IN --confirm-id ID [--overwrite]" },
+    { "sd-mkdir", 2, cmd_sd_mkdir, "SRC PATH --confirm-id ID" },
+    { "sd-rm",   2, cmd_sd_rm,   "SRC PATH --confirm-id ID (a file, or an empty folder)" },
 };
 #define NCMDS (sizeof(cmds) / sizeof(cmds[0]))
 

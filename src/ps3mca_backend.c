@@ -2005,6 +2005,8 @@ static int settled_status(ps3mca_ctx_t *mc, int looks)
     return t;
 }
 
+static int sd_probe(ps3mca_ctx_t *mc);
+
 /* Returns 0 if stopped, -ENODEV when the adaptor is unplugged, or -EBUSY. */
 static pthread_mutex_t watch_mu = PTHREAD_MUTEX_INITIALIZER;
 static void (*watch_adaptor_cb)(const char *, int);
@@ -2040,6 +2042,11 @@ static int watch_adaptor(ps3mca_ctx_t *mc, const char *port, int (*stop)(void), 
     while (!stop()) {
         if (last < 0 || recheck > 0 || idle >= 10) {
             int t = settled_status(mc, 5);
+            /* An empty slot may hold an SD card adapter, which no card command sees and which sends no
+             * insert or remove event (measured): asked each time, about 2 ms. Only while the adaptor
+             * says the slot is empty, so a memory card never gets an SD command. */
+            if (t == 0 && sd_probe(mc) == 1)
+                t = PS3MCA_SD_ADAPTER;
             idle = 0;
             if (recheck > 0)
                 recheck--;
@@ -2419,6 +2426,328 @@ ps1hw_t *ps1hw_open(void)
     ps1hw_t *h = ps1_attach();
     if (h && (watch_prepare(&h->c) != 0 || watch_start(&h->c) != 0)) {
         ps1hw_close(h);
+        return NULL;
+    }
+    return h;
+}
+
+/* ---- a microSD card in a memory card slot adapter (MC2SIO, MX4SIO) --------------------------------
+ * Measured 2026-12-26 with an MC2SIO in the Sony adaptor: AA 40 says 00 (no card), and any AA 42 longer
+ * than one byte is refused (55 AF) because the adaptor waits for an acknowledge after each byte. A
+ * one-byte AA 42 is answered (55 5A 01 00 x), so the SD card's SPI mode works a byte at a time. The bus
+ * sends the low bit first, SD the high bit first: every byte is reversed both ways. Several frames in
+ * one USB write are refused (55 23). Only CMD0/8/9/10/16/17/55/41/58 are sent: nothing writes. */
+
+struct sdhw { ps3mca_ctx_t c; sdhw_info_t info; int writable; };
+
+static uint8_t bitrev(uint8_t b)
+{
+    b = (uint8_t)((b & 0xf0) >> 4 | (b & 0x0f) << 4);
+    b = (uint8_t)((b & 0xcc) >> 2 | (b & 0x33) << 2);
+    return (uint8_t)((b & 0xaa) >> 1 | (b & 0x55) << 1);
+}
+
+/* One byte out, one in. <0: -EIO, -ENODEV, -ECANCELED. */
+static int sd_xbyte(ps3mca_ctx_t *mc, uint8_t out)
+{
+    uint8_t q[5] = { 0xaa, 0x42, 0x01, 0x00, bitrev(out) }, a[64];
+    int t = 0;
+
+    if (ps3mca_cancel && ps3mca_cancel())
+        return -ECANCELED;
+    int r = libusb_bulk_transfer(mc->dev, PS3MCA_EP_OUT, q, sizeof(q), &t, 1000);
+    if (r == 0)
+        r = libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN, a, sizeof(a), &t, 1000);
+    if (r == LIBUSB_ERROR_NO_DEVICE) {
+        latch_removed(mc);
+        return -ENODEV;
+    }
+    if (r != 0) {
+        libusb_bulk_transfer(mc->dev, PS3MCA_EP_IN, a, sizeof(a), &t, 50);
+        return -EIO;
+    }
+    if (t != 5 || a[0] != 0x55 || a[1] != 0x5a || a[2] != 1 || a[3] != 0)
+        return -EIO;
+    return bitrev(a[4]);
+}
+
+static int sd_byte(sdhw_t *h, uint8_t out) { return sd_xbyte(&h->c, out); }
+
+/* Whether an SD card answers CMD0 (go idle, which changes nothing on it): 1, 0, or <0. */
+static int sd_probe(ps3mca_ctx_t *mc)
+{
+    static const uint8_t cmd0[6] = { 0x40, 0, 0, 0, 0, 0x95 };
+    int r;
+
+    for (int i = 0; i < 10; i++)
+        if ((r = sd_xbyte(mc, 0xff)) < 0)
+            return r;
+    for (int i = 0; i < 6; i++)
+        if ((r = sd_xbyte(mc, cmd0[i])) < 0)
+            return r;
+    for (int i = 0; i < 8; i++) {
+        if ((r = sd_xbyte(mc, 0xff)) < 0)
+            return r;
+        if (!(r & 0x80))
+            return r == 0x01;
+    }
+    return 0;
+}
+
+static uint8_t sd_crc7(const uint8_t *d, int n)
+{
+    uint8_t c = 0;
+    for (int i = 0; i < n; i++)
+        for (int k = 7; k >= 0; k--) {
+            int bit = ((d[i] >> k) & 1) ^ ((c >> 6) & 1);
+            c = (uint8_t)((c << 1) & 0x7f);
+            if (bit)
+                c ^= 0x09;
+        }
+    return (uint8_t)(c << 1 | 1);
+}
+
+static uint16_t sd_crc16(const uint8_t *d, int n)
+{
+    uint16_t c = 0;
+    for (int i = 0; i < n; i++) {
+        c ^= (uint16_t)(d[i] << 8);
+        for (int k = 0; k < 8; k++)
+            c = (uint16_t)(c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1);
+    }
+    return c;
+}
+
+/* A command; its R1 answer (0..0x7f), 0xff if none, or <0. */
+static int sd_cmd(sdhw_t *h, int cmd, uint32_t arg)
+{
+    uint8_t f[6] = { (uint8_t)(0x40 | cmd), (uint8_t)(arg >> 24), (uint8_t)(arg >> 16), (uint8_t)(arg >> 8),
+                     (uint8_t)arg, 0 };
+    int r;
+
+    f[5] = sd_crc7(f, 5);
+    if ((r = sd_byte(h, 0xff)) < 0)
+        return r;
+    for (int i = 0; i < 6; i++)
+        if ((r = sd_byte(h, f[i])) < 0)
+            return r;
+    for (int i = 0; i < 10; i++) {
+        if ((r = sd_byte(h, 0xff)) < 0)
+            return r;
+        if (!(r & 0x80))
+            return r;
+    }
+    return 0xff;
+}
+
+/* A data block after a command that sends one: wait for its start token, take n bytes and the CRC. */
+static int sd_data(sdhw_t *h, uint8_t *buf, int n)
+{
+    int r = 0xff;
+
+    for (int i = 0; i < 4000 && r == 0xff; i++)        /* SD allows 100 ms; this is about 0.8 s */
+        if ((r = sd_byte(h, 0xff)) < 0)
+            return r;
+    if (r != 0xfe)
+        return -EIO;
+    for (int i = 0; i < n; i++) {
+        if ((r = sd_byte(h, 0xff)) < 0)
+            return r;
+        buf[i] = (uint8_t)r;
+    }
+    int hi = sd_byte(h, 0xff), lo = hi < 0 ? hi : sd_byte(h, 0xff);
+    if (lo < 0)
+        return lo;
+    return ((uint16_t)(hi << 8 | lo) == sd_crc16(buf, n)) ? 0 : -EIO;
+}
+
+static int sd_start(sdhw_t *h)
+{
+    sdhw_info_t *in = &h->info;
+    uint8_t reg[16], ocr[4];
+    int r, v2 = 0;
+
+    for (int i = 0; i < 10; i++)                        /* 80 clocks to wake it */
+        if ((r = sd_byte(h, 0xff)) < 0)
+            return r;
+    for (int i = 0; ; i++) {
+        if ((r = sd_cmd(h, 0, 0)) < 0)
+            return r;
+        if (r == 0x01)
+            break;
+        if (i == 9)
+            return -ENOMEDIUM;
+    }
+    if ((r = sd_cmd(h, 8, 0x1aa)) < 0)
+        return r;
+    if (r == 0x01) {
+        for (int i = 0; i < 4; i++)
+            if ((r = sd_byte(h, 0xff)) < 0)
+                return r;
+            else
+                ocr[i] = (uint8_t)r;
+        if ((ocr[2] & 0x0f) != 0x01 || ocr[3] != 0xaa)
+            return -ENOMEDIUM;                          /* not the voltage asked for */
+        v2 = 1;
+    }
+    int64_t until = now_ms() + 1500;
+    do {
+        if ((r = sd_cmd(h, 55, 0)) < 0 || (r = sd_cmd(h, 41, v2 ? 1u << 30 : 0)) < 0)
+            return r;
+    } while (r == 0x01 && now_ms() < until);
+    if (r != 0)
+        return -EIO;
+    if (v2) {
+        if ((r = sd_cmd(h, 58, 0)) < 0)
+            return r;
+        for (int i = 0; i < 4; i++)
+            if ((r = sd_byte(h, 0xff)) < 0)
+                return r;
+            else
+                ocr[i] = (uint8_t)r;
+        in->high_capacity = (ocr[0] & 0x40) != 0;
+    }
+    if (!in->high_capacity && sd_cmd(h, 16, 512) != 0)
+        return -EIO;
+    if ((r = sd_cmd(h, 9, 0)) != 0 || (r = sd_data(h, reg, 16)) != 0)
+        return r < 0 ? r : -EIO;
+    if (reg[0] >> 6 == 1) {                             /* CSD 2.0 */
+        uint32_t c_size = (uint32_t)(reg[7] & 0x3f) << 16 | reg[8] << 8 | reg[9];
+        in->sectors = (uint64_t)(c_size + 1) * 1024;
+    } else {                                            /* CSD 1.0 */
+        uint32_t c_size = (uint32_t)(reg[6] & 0x03) << 10 | reg[7] << 2 | reg[8] >> 6;
+        uint32_t mult = (uint32_t)(reg[9] & 0x03) << 1 | reg[10] >> 7, bl = reg[5] & 0x0f;
+        in->sectors = ((uint64_t)(c_size + 1) << (mult + 2)) << bl >> 9;
+    }
+    if ((r = sd_cmd(h, 10, 0)) != 0 || (r = sd_data(h, reg, 16)) != 0)
+        return r < 0 ? r : -EIO;
+    in->maker = reg[0];
+    for (int i = 0; i < 2; i++)
+        in->oem[i] = reg[1 + i] >= 0x20 && reg[1 + i] < 0x7f ? (char)reg[1 + i] : '?';
+    for (int i = 0; i < 5; i++)
+        in->product[i] = reg[3 + i] >= 0x20 && reg[3 + i] < 0x7f ? (char)reg[3 + i] : '?';
+    in->serial = (uint32_t)reg[9] << 24 | reg[10] << 16 | reg[11] << 8 | reg[12];
+    return 0;
+}
+
+void sdhw_info(sdhw_t *h, sdhw_info_t *out) { *out = h->info; }
+
+int sdhw_read(sdhw_t *h, uint64_t lba, uint32_t n, uint8_t *buf)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t s = lba + i;
+        if (s >= h->info.sectors)
+            return -EIO;
+        int r = -EIO;
+        for (int t = 0; t < 3 && r == -EIO; t++) {      /* a byte lost on the way: ask again */
+            r = sd_cmd(h, 17, (uint32_t)(h->info.high_capacity ? s : s * 512));
+            if (r == 0)
+                r = sd_data(h, buf + (size_t)i * 512, 512);
+            else if (r > 0)
+                r = -EIO;
+        }
+        if (r)
+            return r;
+    }
+    return 0;
+}
+
+void sdhw_writable(sdhw_t *h) { h->writable = 1; }
+
+/* CMD24, the data token, the sector and its CRC; then the card's data response (xxx00101 accepted) and its
+ * busy time (DO held low) before it takes the next command. */
+static int sd_put(sdhw_t *h, uint64_t s, const uint8_t *buf)
+{
+    uint16_t crc = sd_crc16(buf, 512);
+    int r = sd_cmd(h, 24, (uint32_t)(h->info.high_capacity ? s : s * 512));
+    if (r != 0)
+        return r < 0 ? r : -EIO;
+    if ((r = sd_byte(h, 0xff)) < 0 || (r = sd_byte(h, 0xfe)) < 0)
+        return r;
+    for (int i = 0; i < 512; i++)
+        if ((r = sd_byte(h, buf[i])) < 0)
+            return r;
+    if ((r = sd_byte(h, (uint8_t)(crc >> 8))) < 0 || (r = sd_byte(h, (uint8_t)crc)) < 0)
+        return r;
+    int resp = 0xff;
+    for (int i = 0; i < 16 && resp == 0xff; i++)
+        if ((resp = sd_byte(h, 0xff)) < 0)
+            return resp;
+    int64_t until = now_ms() + 1000;            /* SD allows 250 ms of busy time per block */
+    do {
+        if ((r = sd_xbyte(&h->c, 0xff)) < 0)
+            return r;
+    } while (r != 0xff && now_ms() < until);
+    if (r != 0xff)
+        return -EIO;
+    if ((resp & 0x1f) != 0x05)
+        return -EIO;                            /* refused: CRC (0x0b) or write error (0x0d) */
+    /* The card's status: protected, or a write error it noticed afterwards. */
+    if ((r = sd_cmd(h, 13, 0)) < 0)
+        return r;
+    int r2 = sd_byte(h, 0xff);
+    if (r2 < 0)
+        return r2;
+    if (r2 & 0x01)                              /* card is locked */
+        return -EROFS;
+    if (r != 0 || r2 != 0)
+        return r2 & 0x20 ? -EROFS : -EIO;     /* write-protect violation, or another error */
+    return 0;
+}
+
+int sdhw_write(sdhw_t *h, uint64_t lba, const uint8_t *buf)
+{
+    uint8_t back[512];
+    if (!h->writable)
+        return -EROFS;
+    if (lba >= h->info.sectors)
+        return -EIO;
+    int r = -EIO;
+    for (int t = 0; t < 3 && (r == -EIO || r == -EILSEQ); t++) {      /* stored wrongly: written again */
+        r = sd_put(h, lba, buf);
+        if (r == 0) {
+            r = sdhw_read(h, lba, 1, back);
+            if (r == 0 && memcmp(back, buf, 512) != 0)
+                r = -EILSEQ;
+        }
+    }
+    return r;
+}
+
+void sdhw_close(sdhw_t *h) { ps3mca_close(&h->c); }
+
+sdhw_t *sdhw_open(void)
+{
+    sdhw_t *h = calloc(1, sizeof(*h));
+    if (!h)
+        return NULL;
+    ps3mca_ctx_t *mc = &h->c;
+    ps3mca_open_error = EIO;
+    if (libusb_init(&mc->usb_ctx) != 0) {
+        free(h);
+        return NULL;
+    }
+    libusb_set_option(mc->usb_ctx, LIBUSB_OPTION_LOG_LEVEL, LIBUSB_LOG_LEVEL_NONE);
+    mc->dev = open_adaptor(mc->usb_ctx, ps3mca_port);
+    int r = mc->dev ? libusb_claim_interface(mc->dev, PS3MCA_INTERFACE) : 0;
+    if (!mc->dev || r != 0) {
+        ps3mca_open_error = !mc->dev ? ENODEV : r == LIBUSB_ERROR_BUSY ? EBUSY : EIO;
+        if (mc->dev)
+            libusb_close(mc->dev);
+        libusb_exit(mc->usb_ctx);
+        free(h);
+        return NULL;
+    }
+    int t = card_status(mc);
+    if (t != 0) {                       /* a memory card answers (or an emulator acting as the adaptor) */
+        ps3mca_open_error = t == 1 || t == 2 ? EMEDIUMTYPE : EIO;
+        sdhw_close(h);
+        return NULL;
+    }
+    r = sd_start(h);
+    if (r) {
+        ps3mca_open_error = r == -ENOMEDIUM ? ENOMEDIUM : r == -ECANCELED ? ECANCELED : r == -ENODEV ? ENODEV : EIO;
+        sdhw_close(h);
         return NULL;
     }
     return h;

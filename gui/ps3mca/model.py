@@ -228,6 +228,7 @@ class Device(QObject):
         self.warning = ""                   # e.g. an interrupted write
         self.load_token = 0
         self.answered_af = False            # the watch saw a MemCard PRO2 with no card ready
+        self.msd = None                     # presence "sd": sd-info of the microSD in an adapter in the slot
 
     @property
     def is_pro2(self):
@@ -304,7 +305,7 @@ class Device(QObject):
                 return "error", "Error"
             return ("ro", "Mounted RO") if self.mount.ro else ("rw", "Mounted RW")
         if self.is_hw and self.presence != "present":
-            return {"no_adaptor": ("off", "No adaptor"),
+            return {"no_adaptor": ("off", "No adaptor"), "sd": ("ok", "microSD"),
                     "foreign": ("busy", "In use"), "not_ready": ("off", "Not ready"), "resting": ("busy", "Leave it alone"),
                     "unknown": ("off", "Not read")}.get(self.presence, ("off", "No card"))
         if self.content == "loading":
@@ -327,6 +328,7 @@ class Device(QObject):
         self.free_kb = self.total_kb = None
         self.content = "idle"
         self.warning = ""
+        self.msd = None
 
     def guard(self, names=()):
         g = Guard(self.key, self.label, self.generation, arg=self.arg)

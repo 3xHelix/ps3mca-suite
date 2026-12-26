@@ -13,8 +13,9 @@ from .util import clean, redact
 MAX_LINE = 32 << 20
 ERROR_CODES = {"usage", "no_card", "removed", "busy", "auth", "ecc", "io", "space", "exists",
                "notfound", "readonly", "mismatch", "badfs", "unsupported", "cancelled", "confirm",
-               "not_ready"}
-HW_WRITERS = {"put": 0, "import": 0, "copy": 2, "rm": 0, "restore": 1, "format": 0, "undelete": 0, "sign": 0}
+               "not_ready", "notempty"}
+HW_WRITERS = {"put": 0, "import": 0, "copy": 2, "rm": 0, "restore": 1, "format": 0, "undelete": 0, "sign": 0,
+              "sd-put": 0, "sd-rm": 0, "sd-mkdir": 0}
 
 
 class EventParser:
@@ -238,7 +239,7 @@ class WatchTask(ToolTask):
             return
         if ev["ev"] == "card" and isinstance(ev.get("present"), bool):
             t = ev.get("type")
-            self._on_card(ev["present"], t if t in (0, 1, 2, 3) else 0, port)     # 3: no card ready
+            self._on_card(ev["present"], t if t in (0, 1, 2, 3, 4) else 0, port)  # 3: no card ready, 4: a microSD adapter
         elif ev["ev"] == "adaptor" and isinstance(ev.get("present"), bool):
             self._on_adaptor(ev["present"], port, ev.get("busy") is True)
         elif ev["ev"] == "adaptors" and isinstance(ev.get("ports"), list) and self._on_ports:

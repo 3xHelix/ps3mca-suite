@@ -95,10 +95,11 @@ def watch(world, skip=()):
         if a != adaptor:
             adaptor = a
             emit({"ev": "adaptor", "present": a})
-        p = a and (3 if os.path.exists(os.path.join(STATE, "not_ready")) else os.path.exists(world.hw_path()))
+        p = a and (3 if os.path.exists(os.path.join(STATE, "not_ready")) else True if os.path.exists(world.hw_path()) else
+                   4 if os.path.exists(os.path.join(STATE, "sd.json")) else False)     # 4: a microSD adapter
         if p != last:
             last = p
-            emit({"ev": "card", "present": p is True, "type": 3 if p == 3 else 2 if p else 0})
+            emit({"ev": "card", "present": p is True, "type": 3 if p == 3 else 4 if p == 4 else 2 if p else 0})
         time.sleep(.03)
     if inject_for("watch").get("mode") == "stubborn":
         time.sleep(3)

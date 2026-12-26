@@ -250,6 +250,7 @@ class World:
         self.hw = None
         self.images = {}
         self.adaptor = True
+        self.sd = None                  # a microSD in an adapter in the adaptor: {name: bytes | {..}}, when no card is in
 
     def load(self, src):
         if is_hw_name(src):
@@ -270,6 +271,12 @@ class World:
     def read_file(self, path):
         with open(path, "rb") as f:
             return f.read()
+
+    def sd_tree(self):
+        return self.sd
+
+    def sd_store(self, tree):
+        self.sd = tree
 
     def write_file(self, path, data):
         with open(path, "xb") as f:
@@ -558,8 +565,123 @@ def run(world, argv):
         d.saves, d.fmcb, d.formatted = {}, False, True
         world.store(a[0], d)
         yield 0, {"ev": "result"}
+    elif cmd in ("sd-info", "sd-ls", "sd-get", "sd-put", "sd-rm", "sd-mkdir"):
+        yield from _sd(world, cmd, a, o["confirm-id"], overwrite)
     else:
         raise ToolFail("usage", "unknown command")
+
+
+SD_CARD_ID = "5d0000000000d3e0"         # the simulated microSD's sd-info card_id
+SD_BAD = set('/\\:*?"<>|')
+
+
+def sd_name_ok(n):
+    """A name a FAT file system can hold (as ps3mca-cli checks it)."""
+    return (0 < len(n) <= 255 and n not in (".", "..") and not n.endswith((" ", "."))
+            and not any(c in SD_BAD or ord(c) < 32 or ord(c) == 127 for c in n))
+
+
+def _sd(world, cmd, a, confirm_id=None, overwrite=False):
+    if not is_hw_name(a[0]):
+        raise ToolFail("unsupported", "the demo has SD cards only in the adaptor")
+    try:
+        card = world.load(a[0])
+    except ToolFail:
+        card = None
+    if card is not None and card.present:
+        raise ToolFail("unsupported", "a memory card is in the adaptor, not an SD card adapter")
+    tree = world.sd_tree()
+    if tree is None:
+        raise ToolFail("no_card", "no SD card answered (an MC2SIO or MX4SIO with a microSD in it)")
+
+    def node(path):
+        n = tree
+        for part in [p for p in path.split("/") if p]:
+            if part in (".", ".."):
+                raise ToolFail("usage", "paths on the SD card are written in full, without . or ..")
+            if not isinstance(n, dict):
+                raise ToolFail("notfound", f"{part}: not found on the SD card")
+            k = next((k for k in n if k.casefold() == part.casefold()), None)
+            if k is None:
+                raise ToolFail("notfound", f"{part}: not found on the SD card")
+            n = n[k]
+        return n
+
+    def size(n):
+        return len(n) if isinstance(n, bytes) else sum(size(x) for x in n.values())
+
+    def parent(path):
+        """The folder holding `path`, and the name in it (as given, or as already on the card)."""
+        parts = [p for p in path.split("/") if p]
+        if not parts:
+            raise ToolFail("usage", "not for the top folder")
+        d = node("/".join(parts[:-1]))
+        if not isinstance(d, dict):
+            raise ToolFail("notfound", f"{parts[-2]} is a file, not a folder")
+        name = parts[-1]
+        return d, next((k for k in d if k.casefold() == name.casefold()), None), name
+
+    if cmd in ("sd-put", "sd-rm", "sd-mkdir"):
+        if confirm_id != SD_CARD_ID:
+            raise ToolFail("confirm", "the SD card in the adaptor is not the confirmed one")
+        d, have, name = parent(a[1])
+        if cmd == "sd-rm":
+            if have is None:
+                raise ToolFail("notfound", f"{name}: not found on the SD card")
+            if isinstance(d[have], dict) and d[have]:
+                raise ToolFail("notempty", f"{have} is a folder that is not empty")
+            del d[have]
+            world.sd_store(tree)
+            yield .2 / world.speed, {"ev": "result", "path": a[1], "card_id": SD_CARD_ID}
+            return
+        if have is None and not sd_name_ok(name):
+            raise ToolFail("unsupported", f"{name}: the file system cannot hold this name")
+        if cmd == "sd-mkdir":
+            if have is not None:
+                raise ToolFail("exists", f"{have} already exists")
+            d[name] = {}
+            world.sd_store(tree)
+            yield .2 / world.speed, {"ev": "result", "path": a[1], "card_id": SD_CARD_ID}
+            return
+        if have is not None and (isinstance(d[have], dict) or not overwrite):
+            raise ToolFail("exists", f"{have} already exists" + (" and is a folder" if isinstance(d[have], dict) else ""))
+        try:
+            data = world.read_file(a[2])
+        except OSError as e:
+            raise ToolFail("notfound", f"{a[2]}: {e.strerror}") from None
+        yield from _steps(world, "write", len(data), 0.5, True)
+        d[have or name] = data
+        world.sd_store(tree)
+        yield 0, {"ev": "result", "path": a[1], "bytes": len(data), "card_id": SD_CARD_ID}
+        return
+    if cmd == "sd-info":
+        yield .3 / world.speed, {"ev": "result", "kind": "hw", "bytes": 32 << 30, "fs": "FAT32", "label": "PS2SD",
+                                 "free_bytes": (20 << 30) - size(tree), "product": "DEMO1", "sdhc": True,
+                                 "card_id": SD_CARD_ID}
+    elif cmd == "sd-ls":
+        n = node(a[1])
+        if not isinstance(n, dict):
+            raise ToolFail("unsupported", f"{a[1]} is a file, not a folder")
+        yield .2 / world.speed, {"ev": "result", "path": a[1], "entries": [
+            {"name": k, "dir": True, "mtime": 1700000000} if isinstance(v, dict) else
+            {"name": k, "dir": False, "size": len(v), "mtime": 1700000000} for k, v in n.items()]}
+    else:
+        n, out = node(a[1]), a[2]
+        if os.path.lexists(out):
+            raise ToolFail("exists", f"{out} already exists")
+        total, files = size(n), [0]
+        yield from _steps(world, "read", total, 0.5, True)
+
+        def put(n, out):
+            if isinstance(n, bytes):
+                world.write_file(out, n)
+                files[0] += 1
+            else:
+                os.mkdir(out)
+                for k, v in n.items():
+                    put(v, os.path.join(out, k))
+        put(n, out)
+        yield 0, {"ev": "result", "path": out, "files": files[0], "bytes": total}
 
 
 # --- fixtures ----------------------------------------------------------------
@@ -681,6 +803,31 @@ class DiskWorld(World):
                 return json.load(f)
         except (OSError, ValueError):
             return {}
+
+    def sd_tree(self):
+        """sd.json: {name: text | {"__b64__": data} | {..}}, the microSD in an adapter in the adaptor."""
+        def tree(n):
+            return {k: (base64.b64decode(v["__b64__"]) if list(v) == ["__b64__"] else tree(v)) if isinstance(v, dict)
+                    else v.encode() for k, v in n.items()}
+        try:
+            with open(os.path.join(self.state, "sd.json")) as f:
+                return tree(json.load(f))
+        except (OSError, ValueError):
+            return None
+
+    def sd_store(self, tree):
+        """Back to sd.json: text as text, anything else in base64."""
+        def plain(n):
+            if isinstance(n, dict):
+                return {k: plain(v) for k, v in n.items()}
+            try:
+                return n.decode("utf-8")
+            except UnicodeDecodeError:
+                return {"__b64__": base64.b64encode(n).decode()}
+        p = os.path.join(self.state, "sd.json")
+        with open(p + ".tmp", "w") as f:
+            json.dump(plain(tree), f)
+        os.replace(p + ".tmp", p)
 
     def hw_path(self, src="hw"):
         ports = self.ports()

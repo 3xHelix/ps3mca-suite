@@ -24,6 +24,7 @@ CODES = {
     "unsupported": "This is not supported.",
     "cancelled": "Cancelled.",
     "confirm": "The card is not the one you confirmed.",
+    "notempty": "The folder is not empty.",
     # produced by this program
     "crash": "The tool stopped unexpectedly.",
     "protocol": "The tool gave an unreadable answer.",

@@ -30,6 +30,12 @@
  * A second adaptor, on USB port 1-2 (the first is on 1-1), is there if FAKE_CARD2 is set. It reads
  * every variable above with a 2 appended (FAKE_STATE2, FAKE_STATS2, FAKE_EVENTS2, ...) and
  * none without. The MagicGate key set is shared: a login only ever follows its own loadkeys.
+ * FAKE_STATE=sd: a microSD in a memory card slot adapter (MC2SIO), FAKE_CARD a disk image: AA 40 says
+ * no card, AA 42 of more than one byte is refused (55 AF, no acknowledge), one byte is an SD card in SPI
+ * mode, bits reversed. FAKE_SDFLIP=N: a byte of the N-th sector read arrives wrong (bad CRC, once).
+ * FAKE_SDMUTE=1: nothing answers. FAKE_SDREADS=FILE: "reads writes" counted. Writes (CMD24) land in FAKE_CARD at exit;
+ * FAKE_SDRO=1 the card is write-protected; FAKE_SDBAD=N the N-th write is stored wrongly; FAKE_SDCUT=N power is
+ * lost at the N-th write (it does not land, nothing answers after).
  * FAKE_ADAPTOR=emulator: string descriptor 1 is refused, as by a MemCard PRO2 acting as the adaptor
  * (a Sony adaptor answers "Renesas"). */
 #include <libusb-1.0/libusb.h>
@@ -82,9 +88,12 @@ static struct timespec t0;
 static const char *env(const char *n) { char b[64]; if (!D->idx) return getenv(n); snprintf(b, sizeof b, "%s2", n); return getenv(b); }
 static long num(const char *n) { const char *e = env(n); return e ? atol(e) : -1; }
 static int state(const char *s) { const char *e = env("FAKE_STATE"); return e && !strcmp(e, s); }
+static unsigned char *sdimg; static long sdsecs, sdreads, sdwrites; static int sddirty, sddead;
 static void save(void) { for (int k = 0; k < 2; k++) { D = &devs[k]; const char *p = env("FAKE_CARD"), *s = env("FAKE_STATS"); FILE *f;
     if (nand && dirty && state("ps1") && (f = fopen(p, "wb"))) { fwrite(ps1, 1, sizeof ps1, f); fclose(f); }
     else if (nand && dirty && (f = fopen(p, "wb"))) { fwrite(nand, PG, pages, f); fclose(f); }
+    if (sdimg && env("FAKE_SDREADS") && (f = fopen(env("FAKE_SDREADS"), "w"))) { fprintf(f, "%ld %ld\n", sdreads, sdwrites); fclose(f); }
+    if (sdimg && sddirty && (f = fopen(env("FAKE_CARD"), "r+b"))) { fwrite(sdimg, 512, sdsecs, f); fclose(f); }
     if (s && (f = fopen(s, "w"))) { fprintf(f, "%ld %ld %ld %ld\n", ops, reads, illegal, unanswered); fclose(f); } } }
 static void load1(void) { if (nand || !env("FAKE_CARD")) return;
     FILE *f = fopen(env("FAKE_CARD"), "rb"); if (!f) exit(99);
@@ -95,8 +104,57 @@ static void load1(void) { if (nand || !env("FAKE_CARD")) return;
     if (state("ps1")) { f = fopen(env("FAKE_CARD"), "rb"); if (fread(ps1, 1, sizeof ps1, f) != sizeof ps1) exit(99); fclose(f); }
     if (env("FAKE_TRACE")) trace = fopen(env("FAKE_TRACE"), "w");
     if (env("FAKE_RLOG")) rlog = fopen(env("FAKE_RLOG"), "w"); }
+static unsigned long r32be(const unsigned char *p) { return (unsigned long)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static void sd_load(void) { FILE *f;
+    if (sdimg || !state("sd")) { return; }
+    if (!(f = fopen(env("FAKE_CARD"), "rb"))) { exit(99); }
+    fseek(f, 0, SEEK_END); sdsecs = ftell(f) / 512; rewind(f); sdimg = malloc(sdsecs * 512 + 1);
+    if (fread(sdimg, 512, sdsecs, f) != (size_t)sdsecs) { exit(99); }
+    fclose(f); }
+static unsigned char rev8(unsigned char b) { unsigned char r = 0; for (int i = 0; i < 8; i++) if (b & 1 << i) r |= 0x80 >> i; return r; }
+static unsigned char crc7f(const unsigned char *d, int n) { unsigned char c = 0;
+    for (int i = 0; i < n; i++) { for (int k = 7; k >= 0; k--) { int bit = ((d[i] >> k) & 1) ^ ((c >> 6) & 1); c = (c << 1) & 0x7f; if (bit) c ^= 9; } }
+    return c << 1 | 1; }
+static unsigned crc16f(const unsigned char *d, int n) { unsigned c = 0; for (int i = 0; i < n; i++) { c ^= d[i] << 8;
+    for (int k = 0; k < 8; k++) c = (c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1) & 0xffff; } return c; }
+static unsigned char sdq[700], sdc[6], sdrx[514]; static int sdqn, sdqi, sdcn, sd_idle, sd_ready, sd_app, sd_acmd41, sdrxn = -1;
+static unsigned long sdrxat; static int sdlocked_err;
+static void sdput(const unsigned char *d, int n) { memcpy(sdq + sdqn, d, n); sdqn += n; }
+static void sdblock(const unsigned char *d, int n, int flip) { unsigned char t[3] = { 0xff, 0xff, 0xfe }, c[2]; unsigned k = crc16f(d, n);
+    sdput(t, 3); sdput(d, n); if (flip) sdq[sdqn - n + 100] ^= 0x10; c[0] = k >> 8; c[1] = k & 0xff; sdput(c, 2); }
+static void sd_command(void) { unsigned char r[8] = { 0xff }, reg[16] = { 0 }; int cmd = sdc[0] & 0x3f; unsigned long arg = r32be(sdc + 1);
+    sdqn = sdqi = 0;
+    if ((cmd == 0 || cmd == 8) && crc7f(sdc, 5) != sdc[5]) { r[1] = 0x09; sdput(r, 2); return; }      /* CRC error */
+    if (cmd == 0) { sd_idle = 1; sd_ready = 0; r[1] = 1; sdput(r, 2); }
+    else if (!sd_idle && !sd_ready) { }                                                                  /* not in SPI mode: silent */
+    else if (cmd == 8) { r[1] = 1; r[2] = r[3] = 0; r[4] = 1; r[5] = arg & 0xff; sdput(r, 6); }
+    else if (cmd == 55) { sd_app = 1; r[1] = sd_ready ? 0 : 1; sdput(r, 2); return; }
+    else if (cmd == 41 && sd_app) { if (++sd_acmd41 >= 2) sd_ready = 1, sd_idle = 0; r[1] = sd_ready ? 0 : 1; sdput(r, 2); }
+    else if (cmd == 58) { r[1] = sd_ready ? 0 : 1; r[2] = sd_ready ? 0xc0 : 0x00; r[3] = 0xff; r[4] = 0x80; r[5] = 0; sdput(r, 6); }
+    else if (!sd_ready) { r[1] = 0x01 | 0x04; sdput(r, 2); }
+    else if (cmd == 9) { unsigned long c = sdsecs / 1024 - 1; reg[0] = 0x40; reg[7] = c >> 16 & 0x3f; reg[8] = c >> 8; reg[9] = c; r[1] = 0; sdput(r, 2); sdblock(reg, 16, 0); }
+    else if (cmd == 10) { reg[0] = 0x27; memcpy(reg + 1, "SMFAKE1", 7); r[1] = 0; sdput(r, 2); sdblock(reg, 16, 0); }
+    else if (cmd == 24) { r[1] = arg >= (unsigned long)sdsecs ? 0x40 : 0; sdput(r, 2); if (!r[1]) { sdrxn = -2; sdrxat = arg; } }
+    else if (cmd == 13) { r[1] = 0; r[2] = (unsigned char)sdlocked_err; sdlocked_err = 0; sdput(r, 3); }
+    else if (cmd == 17) { r[1] = arg >= (unsigned long)sdsecs ? 0x40 : 0; sdput(r, 2); if (!r[1]) { sdreads++; sdblock(sdimg + arg * 512, 512, sdreads == num("FAKE_SDFLIP")); } }
+    else { r[1] = 0x04; sdput(r, 2); }
+    sd_app = 0; }
+static void sd_written(void) { unsigned char w = 0xe5, busy[3] = { 0, 0, 0 }; unsigned k = sdrx[512] << 8 | sdrx[513];
+    sdqn = sdqi = 0;
+    if (k != crc16f(sdrx, 512)) { w = 0xeb; sdput(&w, 1); return; }                  /* CRC refused */
+    if (++sdwrites == num("FAKE_SDCUT")) { sddead = 1; return; }
+    if (num("FAKE_SDRO") == 1) { sdput(&w, 1); sdput(busy, 3); sdlocked_err = 0x20; return; }
+    memcpy(sdimg + sdrxat * 512, sdrx, 512); sddirty = 1;
+    if (sdwrites == num("FAKE_SDBAD")) sdimg[sdrxat * 512 + 7] ^= 0x40;
+    sdput(&w, 1); sdput(busy, 3); }
+static unsigned char sd_xfer(unsigned char in) { unsigned char o = sdqi < sdqn ? sdq[sdqi++] : 0xff;
+    if (num("FAKE_SDMUTE") == 1 || sddead) return 0xff;
+    if (sdrxn == -2) { if (in == 0xfe) sdrxn = 0; return o; }                            /* waiting for the data token */
+    if (sdrxn >= 0) { sdrx[sdrxn++] = in; if (sdrxn == 514) { sdrxn = -1; sd_written(); } return 0xff; }
+    if (sdcn || (in & 0xc0) == 0x40) { sdc[sdcn++] = in; if (sdcn == 6) { sdcn = 0; sd_command(); } }
+    return o; }
 static void load(void) { static int done; if (done) return; done = 1;
-    for (int k = 0; k < 2; k++) { D = &devs[k]; D->idx = k; jam = 1; wpage = eblk = -1; slot = -2; p1flag = 8; D->stale = -2; load1(); }
+    for (int k = 0; k < 2; k++) { D = &devs[k]; D->idx = k; jam = 1; wpage = eblk = -1; slot = -2; p1flag = 8; D->stale = -2; if (state("sd")) sd_load(); else load1(); }
     D = &devs[0]; clock_gettime(CLOCK_MONOTONIC, &t0); atexit(save); }
 /* One flash operation; returns 1 if the card dies during it. */
 static int op(void) { ops++; dirty = 1; if (ops == num("FAKE_SIG_OP")) raise(SIGTERM);
@@ -189,7 +247,12 @@ static void cmd(const unsigned char *p, int len) { if (state("ps1")) { cmd1(p, l
 int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *d, unsigned char e, unsigned char *b, int n, int *got, unsigned t) { (void)t;
     int r = 0; pthread_mutex_lock(&mu); D = (struct fdev *)(void *)d; *got = 0;
     if (e == 2) { *got = n; out++;
-        if (n == 2 && b[0] == 0xaa && b[1] == 0x40) { reply[0] = 0x55; reply[1] = state("notready") || (state("pro2") && jam) ? 0xaf : removed || state("nocard") ? 0 : state("ps1") ? 1 : 2; rlen = 2; }
+        if (state("sd") && n == 2 && b[0] == 0xaa && b[1] == 0x40) { reply[0] = 0x55; reply[1] = 0; rlen = 2; }
+        else if (state("sd") && n >= 5 && b[0] == 0xaa && b[1] == 0x42) {
+            if (n != 5 || b[2] != 1 || b[3] != 0) { reply[0] = 0x55; reply[1] = 0xaf; rlen = 2; }
+            else { reply[0] = 0x55; reply[1] = 0x5a; reply[2] = 1; reply[3] = 0; reply[4] = rev8(sd_xfer(rev8(b[4]))); rlen = 5; } }
+        else if (state("sd")) { reply[0] = 0x55; reply[1] = 0x23; rlen = 2; illegal++; }
+        else if (n == 2 && b[0] == 0xaa && b[1] == 0x40) { reply[0] = 0x55; reply[1] = state("notready") || (state("pro2") && jam) ? 0xaf : removed || state("nocard") ? 0 : state("ps1") ? 1 : 2; rlen = 2; }
         else if (state("pro2") && n == 9 && b[0] == 0xaa && b[1] == 0x52 && b[2] == 3 && b[7] == 0x55 && b[8] == 0x2b) {
             long pg = b[3] | b[4] << 8 | (long)b[5] << 16 | (long)b[6] << 24; if (pg >= pages) { illegal++; pg = 0; }
             if (!removed && ++reads == num("FAKE_SIG_READ")) raise(SIGTERM);
@@ -210,6 +273,8 @@ int LIBUSB_CALL libusb_bulk_transfer(libusb_device_handle *d, unsigned char e, u
             reply[0] = 0x55; reply[1] = 0xa4; rlen = 2; }  /* the Sony adaptor refuses Sony's own page read */
         else if (state("notready") || state("mute") || (state("pro2") && (jam || (n >= 6 && (b[4] == 0x8b || (b[4] == 0x81 && b[5] < 0x30)
                                                                                               && b[5] != 0x11 && b[5] != 0x26 && b[5] != 0x27 && b[5] != 0x28))))) { unanswered++; jam = 1; }
+        else if (n == 5 && b[0] == 0xaa && b[1] == 0x42 && b[2] == 1 && b[3] == 0 && (removed || state("nocard"))) {
+            reply[0] = 0x55; reply[1] = 0x5a; reply[2] = 1; reply[3] = 0; reply[4] = 0xff; rlen = 5; }  /* an empty slot: nothing drives the line */
         else if (n >= 6 && b[0] == 0xaa && b[1] == 0x42 && b[2] == n - 4) cmd(b + 4, n - 4);
         else illegal++; }
     else if (!rlen) r = LIBUSB_ERROR_TIMEOUT;
@@ -240,7 +305,7 @@ int LIBUSB_CALL libusb_interrupt_transfer(libusb_device_handle *d, unsigned char
 int LIBUSB_CALL libusb_init(libusb_context **c) { (void)c; load(); return 0; }
 int libusb_set_option(libusb_context *c, enum libusb_option o, ...) { (void)c; (void)o; return 0; }
 /* Plugged in: its card was given and its state is not "none". Call with mu held. */
-static int here(int k) { D = &devs[k]; return nand && !state("none"); }
+static int here(int k) { D = &devs[k]; return (nand || (state("sd") && sdimg)) && !state("none"); }
 libusb_device_handle *LIBUSB_CALL libusb_open_device_with_vid_pid(libusb_context *c, uint16_t v, uint16_t p) { (void)c; (void)v; (void)p;
     pthread_mutex_lock(&mu); int h = here(0); pthread_mutex_unlock(&mu); return h ? (libusb_device_handle *)(void *)&devs[0] : NULL; }
 ssize_t LIBUSB_CALL libusb_get_device_list(libusb_context *c, libusb_device ***list) { (void)c; static libusb_device *l[3]; int n = 0;

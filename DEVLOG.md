@@ -337,6 +337,41 @@ A reviewer agent went over 8dc5f4d..d3a525b; every finding was re-run before fix
   import 2046 -> 1566 page writes, rm 132 -> 116; cut at every rm step and 245 import points, all clean and writable.
   On hardware the 200 KB import went 73.8 s -> 72.0 s: 58 s of it is the pre-backup, a page write is ~1.2 ms.
 
+## microSD adapters (MC2SIO, MX4SIO) in the Sony adaptor, 2026-12-26
+- The adapter is an SD card wired to the card's lines; the PS2 drives it in SPI mode with the acknowledge wait off.
+  The Sony adaptor cannot: AA 40 says 00 (no card), and an AA 42 of more than one byte is refused (55 AF), as the
+  adaptor waits for an acknowledge after every byte but the last. One-byte AA 42 frames are answered, so the SD card
+  works a byte per USB exchange, bits reversed (the bus sends the low bit first). Several frames in one USB write are
+  refused (55 23); the adaptor is fine after. About 0.2 ms an exchange: ~4 KB/s.
+- On a 64 GB Lexar (SDXC, FAT32 at sector 63): starts in 0.05 s (CMD0, CMD8, ACMD41, CMD58, CSD, CID); the top
+  folder listed in 1.3 s; 11 files of /CFG copied in 2.3 s; a 26 KB PNG in 9.6 s, every chunk's CRC valid.
+- sdhw_* in ps3mca_backend.c (reads only: CMD0/8/9/10/16/17/55/41/58; every sector's CRC16 checked, 3 tries).
+  tool_sd.inc: FAT12/16/32 and exFAT, whole card or the first such partition (MBR, GPT), long names, a chain that
+  loops or leaves the volume refused; names are never paths (/ \ : . .. replaced). sd-info, sd-ls, sd-get (a file or a
+  folder tree, never over anything). The app: File > Browse microSD in Adaptor.
+- The adaptor sends no insert/remove event for the adapter and AA 40 stays 00 (measured: pulled out and put back
+  while listening). So the watch, whenever AA 40 says empty, sends CMD0 (about 2 ms) and reports type 4 if an SD card
+  answers; a memory card never gets an SD command. The app shows the slot as "microSD adapter" with sd-info's size,
+  file system and label, and Browse.
+- Writing (2026-12-26): sdhw_write (CMD24, data response, busy wait, CMD13 status, then read back and compared; a
+  sector stored wrongly is written again). sd-put (new or --overwrite), sd-mkdir, sd-rm (a file or an empty folder),
+  all with --confirm-id (sd-info's card_id: a hash of the CID, never the serial). Order: new clusters marked used and
+  filled, then the entry switched (exFAT: stream entry last), then the old clusters freed; FAT32's free count is set
+  unknown until the end. A stop leaves the old contents or the new; at worst clusters marked used that nothing points
+  to, the FAT copies differing, or (new long names) an orphaned long-name part: all ignored by systems, tidied by fsck.
+  New long names get a unique 8.3 alias; exFAT names are hashed with the volume's own up-case table. Folders grow
+  by a cluster when full (an exFAT folder stored contiguously gets a FAT chain first). Free space is searched from
+  FAT32's hint, else from the end of the volume backwards.
+- Tests: after every write sequence fsck.fat / fsck.exfat -n must be clean (FAT12, FAT16 with 512-byte clusters so
+  folders grow, FAT32 whole and GPT, exFAT, and through the simulated adapter); mtools reads the same bytes; power cut
+  at each of the 331 writes of a replacement and the 59 of a new file: old or new contents, fsck finds only the
+  leftovers above. FAKE_SDRO, FAKE_SDBAD, FAKE_SDCUT. An empty slot answers one-byte AA 42 with FF (as measured), so
+  the watch's probe is legal there; with a card in it still counts as illegal.
+- The app (in the main window): Edit (text up to 256 KB, encoding and line endings kept), Copy from PC (up to 8 MB a
+  file), New Folder, Delete, Copy to PC; every file replaced or deleted is first copied to backup_dir/sd-backups.
+- test/sd_test.py: images from mkfs.fat/mtools (FAT12/16/32; whole, MBR, GPT) and exFAT built in the test and
+  passed by fsck.exfat; damaged images; FAKE_STATE=sd simulates the adapter (FAKE_SDFLIP, FAKE_SDMUTE).
+
 ## Faster writes to large cards, 2026-12-02
 Measured with the simulated adaptor on a copy of the 128 MB card (FAKE_RLOG lists every page read and programmed):
 importing a 78 KB save read 4807 pages, 2032 of them two whole passes over the 512 KB allocation table (free space

@@ -27,6 +27,10 @@ It is made of three programs:
 - **PS1 cards**: everything above except FreeMcBoot, plus recovering deleted saves
 - **Card images**: PCSX2 `.ps2`, OPL `.vmc`, MemCard PRO2 `.mc2`, and PS1 `.mcr` / `.mcd` (`.gme`, `.mem`, `.vgs`, `.psx` can be read)
 - **MemCard PRO2**: manage its virtual cards over the network, and work on the card files of its SD card
+- **microSD adapters** (MC2SIO, MX4SIO) in the Sony adaptor: shown like a card, with its files in the main window.
+  Copy files off and on, edit small text files (OPL and FreeMcBoot settings, cheats), make folders and delete.
+  Every file is backed up before it is replaced or deleted. The adaptor passes an SD card along one byte at a time
+  (about 4 KB/s), so this suits settings and small files; copy games with a USB card reader
 - **PS2 settings editor** for OPL (display, devices, network share), FreeMcBoot (buttons, menu) and uLaunchELF,
   checked against what each program accepts
 - **Speed test** to see how fast the adaptor reads and writes
@@ -199,6 +203,9 @@ ps3mca-cli backup hw my-card.ps2         # whole card to a file, verified
 ps3mca-cli export hw BASLUS-20001 save.psu
 ps3mca-cli import my-card.ps2 save.psu   # into an image
 ps3mca-cli speed hw                      # how fast the adaptor reads
+ps3mca-cli sd-ls hw /OPL                 # a microSD adapter (MC2SIO/MX4SIO) in the adaptor: list a folder
+ps3mca-cli sd-get hw /CFG cfg-copy       # copy a file or folder off it
+ps3mca-cli sd-put hw /OPL/conf_opl.cfg conf_opl.cfg --confirm-id ID --overwrite   # ID from sd-info
 ```
 
 `hw` means the card in the adaptor; anything else is an image file. Commands that write to a card need

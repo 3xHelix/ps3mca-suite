@@ -370,7 +370,7 @@ class Studio(QObject):
             return
         first = hw.key not in self._first_event
         self._first_event.add(hw.key)
-        new = "present" if present else "not_ready" if kind == 3 else "empty"
+        new = "present" if present else "not_ready" if kind == 3 else "sd" if kind == 4 else "empty"
         hw.answered_af = kind == 3
         swapped = present and hw.presence == "present" and kind != hw.kind
         if present:
@@ -395,8 +395,34 @@ class Studio(QObject):
                 self.load(hw)
         elif was == "present":
             self.toast.emit("warn", "Memory card removed", "The card was taken out of the adaptor.")
+        if new == "sd":
+            if not first:
+                self.toast.emit("info", "microSD adapter", "In the adaptor. Its files are shown in Contents.")
+            self._load_sd(hw)
+        elif was == "sd" and new == "empty":
+            self.toast.emit("info", "microSD adapter removed", "The adapter was taken out of the adaptor.")
         if new != "present" and hw is self.hw:
             self._automount_due = False
+
+    def _load_sd(self, dev):
+        """The microSD's size, file system and label, in the background (a second or so). What was known stays
+        until the new answer (taking the adapter out clears it)."""
+        if dev.key in self._bg or dev.busy or self.closing:
+            return
+
+        def body(_op):
+            return (yield self.env.task(tool.build("sd-info", dev.arg), "Reading the SD card"))
+
+        def done(op):
+            self._bg.pop(dev.key, None)
+            if dev.presence == "sd" and op.outcome and op.outcome.ok:
+                dev.msd = op.outcome.data
+            dev.changed.emit()
+            dev.contents_changed.emit()
+        op = ops.Operation(f"Read the SD card in {dev.name}", "sd_info", body, [dev.key], background=True)
+        self._bg[dev.key] = op
+        op.finished.connect(lambda _o: done(op))
+        op.start(self)
 
     _automount_due = False
     _rest = object()
@@ -589,7 +615,9 @@ class Studio(QObject):
         if not self.closing:
             for k in op.devices:
                 d = self.device(k)
-                if d and not (op.kind in ("mount", "unmount") and o.ok and d.is_hw and not d.mount):
+                if op.kind in ("sd_browse", "sd_write"):
+                    pass        # the microSD panel reads again what it needs
+                elif d and not (op.kind in ("mount", "unmount") and o.ok and d.is_hw and not d.mount):
                     self.load(d)
                 elif d and op.kind == "unmount" and self.settings.autoload:
                     pass  # the restarted watch reports the card and triggers a load
@@ -604,6 +632,8 @@ class Studio(QObject):
     def load(self, dev, user=False):
         if dev.busy or self.closing or dev not in self.devices or (dev.is_hw and self.resting):
             return
+        if dev.is_hw and not dev.mount and dev.presence == "sd":
+            return self._load_sd(dev)           # Refresh: the SD card's details again
         if dev.is_hw and not dev.mount and dev.presence in ("no_adaptor", "empty", "not_ready") and not user:
             return
         if dev.is_hw and not dev.mount and self.arbiter.foreign:

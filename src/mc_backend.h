@@ -205,6 +205,8 @@ extern int ps3mca_open_error;
 
 /* Card type reported for an adaptor that answers, but not with 0, 1 or 2. */
 #define PS3MCA_NOT_READY 3
+/* Card type the watch reports for an empty slot holding an SD card adapter (MC2SIO, MX4SIO): see sdhw_open. */
+#define PS3MCA_SD_ADAPTER 4
 
 /* If set and it returns non-zero, requests to the card fail with -ECANCELED. */
 extern int (*ps3mca_cancel)(void);
@@ -237,6 +239,30 @@ int      ps1hw_write(ps1hw_t *h, uint32_t sector, const uint8_t *data);
 int      ps1hw_sony(ps1hw_t *h);    /* answers Get ID as Sony cards do */
 int      ps1hw_gone(ps1hw_t *h);
 void     ps1hw_close(ps1hw_t *h);
+
+/* A microSD card in a memory card slot adapter (MC2SIO, MX4SIO) in the Sony adaptor: an SD card in SPI
+ * mode on the card's lines. The adaptor waits for the card's acknowledge after every byte but the last,
+ * which an SD card never gives, so every exchange is a single byte (about 4 KB/s). No command that
+ * writes is sent unless sdhw_writable() was called. */
+typedef struct sdhw sdhw_t;
+typedef struct {
+    uint64_t sectors;               /* 512-byte sectors */
+    int      high_capacity;         /* SDHC/SDXC (block addressed) */
+    uint8_t  maker;                 /* CID manufacturer ID */
+    char     oem[3], product[6];    /* from the CID, printable ASCII */
+    uint32_t serial;
+} sdhw_info_t;
+/* NULL: ps3mca_open_error is ENODEV no adaptor, EBUSY in use, EMEDIUMTYPE a memory card is in it,
+ * ENOMEDIUM nothing answers as an SD card, EIO other. */
+sdhw_t  *sdhw_open(void);
+void     sdhw_info(sdhw_t *h, sdhw_info_t *out);
+/* n sectors from lba into buf (n * 512 bytes), checked by their CRC. 0, -EIO, -ECANCELED, -ENODEV. */
+int      sdhw_read(sdhw_t *h, uint64_t lba, uint32_t n, uint8_t *buf);
+/* One sector written (CMD24), then read back and compared. 0, -EIO, -EILSEQ (read back differently),
+ * -EROFS (the card's write-protect), -ECANCELED, -ENODEV. Only after sdhw_writable(h). */
+int      sdhw_write(sdhw_t *h, uint64_t lba, const uint8_t *buf);
+void     sdhw_writable(sdhw_t *h);
+void     sdhw_close(sdhw_t *h);
 
 /* Speed test. While ps3mca_timing is set every command/answer pair is timed, by sub-command
  * (the byte after 0x81). ps3mca_put_raw_block erases a block and writes pages exactly as read

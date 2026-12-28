@@ -97,4 +97,16 @@ int  ps2fs_layout_writable(uint32_t ppb, uint32_t erase_pages);
 int  ps2fs_sb_from_journal(uint32_t total, uint32_t erase_pages,
                            int (*rd)(void *ctx, uint32_t page, uint8_t *buf), void *ctx,
                            ps2fs_superblock_t *out);
+
+/* What a PS2 makes of a card (Sony's mcman, mcman_setdevinfos and mcman_checkBackupBlocks). */
+/* Format version 1.0 (bytes 28 and 30 of page 0): the console treats the card as unformatted. */
+int  ps2fs_sb_unformatted(const ps2fs_superblock_t *s);
+/* The console's corrections of alloc_end: version 1.1 cards whose alloc_end counts from cluster 0,
+ * and never past the card. */
+void ps2fs_sb_adjust(ps2fs_superblock_t *s);
+/* The first two root entries must be named exactly "." and "..", or the card is unformatted. */
+int  ps2fs_root_names_ok(const char n0[32], const char n1[32]);
+/* Whether the journal's erased marks read as zeroes: the card's own flag on hardware (the
+ * console takes it from the card, never from the superblock), the superblock's in an image. */
+int  ps2fs_erases_to_zero(mc_backend_t *b, const ps2fs_superblock_t *s);
 #endif

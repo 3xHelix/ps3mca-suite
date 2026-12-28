@@ -797,6 +797,7 @@ class MainWindow(QMainWindow):
         d = op.outcome.data
         bad = bool(d["errors"] or d["ecc_bad"] or d["lost_clusters"])
         notes = [("error", e) for e in d["errors"][:6]]
+        notes += [("warn", w) for w in d.get("warnings", [])[:4]]
         if d["lost_clusters"]:
             notes.append(("info", "Lost clusters only waste space; no save is damaged by them."))
         self._present_later(MessageSheet(

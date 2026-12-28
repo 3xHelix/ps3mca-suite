@@ -4,7 +4,8 @@
 $FAKE_TOOL_STATE holds hw.json (the inserted card; absent = no card), inject.json
 (failure injection, {command: {...}}) and calls.log (one JSON argv per line).
 inject: {"mode": "error", "code": C} | "crash" | "garbage" | "noresult" | "twice" |
-        "badexit" | "truncated" | "slow", "seconds": N | "hang" | "swap", "card_id": ID
+        "badexit" | "truncated" | "slow", "seconds": N | "hang" | "swap", "card_id": ID |
+        "extra", "result": {...} (merged into the result event)
 """
 import json
 import os
@@ -190,6 +191,8 @@ def body(world, cmd, argv, mode, inj):
                 sys.stdout.write(json.dumps(ev)[:-5])
                 sys.stdout.flush()
                 return 0
+            if ev["ev"] == "result" and mode == "extra":
+                ev = {**ev, **inj.get("result", {})}
             emit(ev)
             if ev["ev"] == "result" and mode == "twice":
                 emit(ev)

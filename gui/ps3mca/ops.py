@@ -492,7 +492,9 @@ def make_check(st, key, label):
         errs = [clean(e, 200) for e in errs[:50]] if isinstance(errs, list) else ["unreadable result"]
         num = {k: d.get(k) if isinstance(d.get(k), int) else 0
                for k in ("ecc_corrected", "ecc_bad", "lost_clusters")}
-        return {"errors": errs, **num}
+        warns = d.get("warnings")
+        warns = [clean(w, 200) for w in warns[:10] if isinstance(w, str)] if isinstance(warns, list) else []
+        return {"errors": errs, "warnings": warns, **num}
     return Operation(f"Check {label}", "check", body, [key])
 
 

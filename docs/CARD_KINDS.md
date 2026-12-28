@@ -17,6 +17,10 @@ Evidence, not proof: a clone could hold every key set. The app says "answers lik
 | challenge | varies, may repeat | varies, may repeat | constant in 15 logins |
 
 - 8b 27 is not an assigned MMCE product ID (2 is the PRO2), so it is shown as "likely".
+  By mmceman's protocol document (read, not tried): 8b replaces 81 as the first byte, and the reply is ff aa 00,
+  version, product, revision, ff. So this reply says version 8b, product 27, revision 00, end 00: not what the
+  document gives for a PRO2 (product 02, end ff). Get card and get channel also end in 00 and read 0 here, so
+  firmware 1.6.0 behind the adaptor may only be filling the reply. Not shifted: nothing goes in front of 8b.
 - The slot (F7) is remembered by the card until it loses power. Login tries: configured keys with the slot as it is,
   developer in slot 0, retail in slot 1. If a slot was selected, it is set back to 0 on close.
 - Third-party cards that log in (and so have a card ID) are written like Sony cards, also those that erase 32 pages at

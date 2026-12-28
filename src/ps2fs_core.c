@@ -32,7 +32,7 @@ static uint8_t *part;            /* per cluster, read-only mounts: read on its o
 #define BLANK 2
 static uint8_t *dirty;           /* per cluster: P_* */
 static int free_on_card(uint32_t c);
-static int      rw, poisoned, clean;
+static int      rw, poisoned, clean, zeros;
 /* Kept by ps2fs_unmount_keep() for the next mount of the same card. */
 static struct { mc_backend_t *b; uint32_t blocks; uint8_t *cache, *base, *loaded, *part; } warm;
 static atomic_int unsaved;
@@ -1108,7 +1108,7 @@ static int replay_journal(void)
     int torn = r1 || r2;
     memcpy(&v1, mk, 4);
     memcpy(&v2, mk + MC_PAGE_SIZE, 4);
-    if (sb.card_flags & 0x10) {                /* card erases to zeroes */
+    if (zeros) {                               /* card erases to zeroes */
         v1 = v1 ? v1 : NONE;
         v2 = v2 ? v2 : NONE;
     }
@@ -1143,7 +1143,7 @@ static int replay_journal(void)
     if (rd == 0 || rd == -EBADMSG) {
         memcpy(&v1, mk, 4);
         if (rd || (v1 != NONE && v1 != 0)) {           /* image file: clear explicitly (the marks are in */
-            memset(mk, sb.card_flags & 0x10 ? 0 : 0xff, sizeof(mk));   /* its first 16 pages) */
+            memset(mk, zeros ? 0 : 0xff, sizeof(mk));   /* its first 16 pages) */
             r = B->write_block(B->ctx, j2 * k, mk, 0, 0);
         }
     }
@@ -1213,6 +1213,39 @@ int ps2fs_sb_from_journal(uint32_t total, uint32_t erase_pages,
     return -1;
 }
 
+int ps2fs_sb_unformatted(const ps2fs_superblock_t *s)
+{
+    return s->version[0] == '1' && s->version[2] == '0';
+}
+
+void ps2fs_sb_adjust(ps2fs_superblock_t *s)
+{
+    uint32_t cpb = s->pages_per_block / PPC;
+    if (s->version[0] == '1' && s->version[2] == '1' && cpb * s->backup_block2 == s->alloc_end &&
+        s->alloc_end > s->alloc_offset)
+        s->alloc_end -= s->alloc_offset;
+    if (s->alloc_end > s->clusters_per_card - s->alloc_offset)
+        s->alloc_end = s->clusters_per_card - s->alloc_offset;
+}
+
+int ps2fs_root_names_ok(const char n0[32], const char n1[32])
+{
+    return n0[0] == '.' && n0[1] == 0 && n1[0] == '.' && n1[1] == '.' && n1[2] == 0;
+}
+
+int ps2fs_erases_to_zero(mc_backend_t *b, const ps2fs_superblock_t *s)
+{
+    if (b && b->describe) {
+        mc_desc_t d;
+        memset(&d, 0, sizeof(d));
+        d.erased = 0xff;
+        b->describe(b->ctx, &d);
+        if (d.hw)
+            return d.erased == 0;
+    }
+    return (s->card_flags & 0x10) != 0;
+}
+
 int ps2fs_mount(mc_backend_t *b, int writable)
 {
     uint8_t p[MC_PAGE_SIZE];
@@ -1239,8 +1272,8 @@ int ps2fs_mount(mc_backend_t *b, int writable)
         fprintf(stderr, "[ps2fs] unsupported or damaged superblock\n");
         return -EINVAL;
     }
-    if (sb.alloc_end > sb.clusters_per_card - sb.alloc_offset)
-        sb.alloc_end = sb.clusters_per_card - sb.alloc_offset;
+    ps2fs_sb_adjust(&sb);
+    zeros = ps2fs_erases_to_zero(b, &sb);
     /* The console only allocates this many, keeping spares for bad blocks. */
     maxalloc = sb.clusters_per_card / 1000 * 1000 + 1;
     if (maxalloc > sb.alloc_end)
@@ -1270,6 +1303,14 @@ int ps2fs_mount(mc_backend_t *b, int writable)
         root(&r) || r.de.name[0] != '.' || !(r.de.mode & DF_DIRECTORY) ||
         fat_get(sb.rootdir_cluster, &v) || !(v & FAT_USED)) {
         fprintf(stderr, "[ps2fs] cannot mount: filesystem damaged or unreadable\n");
+        ps2fs_unmount();
+        return -EIO;
+    }
+    ps2fs_node_t up;
+    if (rw && (ps2fs_sb_unformatted(&sb) || load(sb.rootdir_cluster, 1, &up) ||
+               !ps2fs_root_names_ok(r.de.name, up.de.name))) {
+        fprintf(stderr, "[ps2fs] a PS2 would take this card for unformatted; mount with -o ro "
+                        "to rescue files\n");
         ps2fs_unmount();
         return -EIO;
     }

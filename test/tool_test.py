@@ -824,6 +824,53 @@ def t_blind_and_file_verify():
         ok("blind same card " + name, clean("a " + name, h1.img) == clean("b " + name, h2.img))
         clean("blind " + name, h2.img); h1.drop(); h2.drop()
 
+# ---- what a PS2 makes of a card (Sony's mcman) -------------------------
+def t_ps2_rules():
+    base = mkimg(8, "raw"); good("import", base, mkpsu(files=FILES[:3])); b0 = rd(base); B = 8192
+    ao = struct.unpack_from("<I", b0, 52)[0]; root = ao * 1024
+    def img(edit, fmt="raw"):
+        b = bytearray(b0); edit(b); p = tmp("." + fmt); wr(p, b)
+        if fmt == "raw": return p
+        q = tmp(".ps2"); good("convert", p, q, "--format", "ps2"); return q
+    def ver(v): return lambda b: b.__setitem__(slice(28, 35), v)
+    # version 1.0: unformatted to a PS2; read, never written; a quick format refuses, a rebuild mends it
+    p = img(ver(b"1.0.0.0")); h = sha(p)
+    c = good("check", p); ok("v1.0 check", any("version 1.0" in e for e in c["errors"]), c)
+    ok("v1.0 still readable", len(good("ls", p)["entries"]) >= 1)
+    bad("badfs", "import", p, mkpsu(b"NEW")); bad("badfs", "format", p); ok("v1.0 untouched", sha(p) == h)
+    good("format", p, "--rebuild"); ok("v1.0 rebuilt", good("check", p)["errors"] == [] and rd(p)[28:35] == b"1.2.0.0")
+    # the second root entry must be ".."
+    p = img(lambda b: b.__setitem__(slice(root + 512 + 64, root + 512 + 67), b".x\0")); h = sha(p)
+    c = good("check", p); ok("root .. check", any('".."' in e for e in c["errors"]), c)
+    ok("root .. still readable", len(good("ls", p)["entries"]) >= 1)
+    bad("badfs", "import", p, mkpsu(b"NEW")); ok("root .. untouched", sha(p) == h)
+    good("format", p); ok("root .. formatted", good("check", p)["errors"] == [])
+    p = img(lambda b: b.__setitem__(slice(root + 64, root + 66), b".a")); ok("root . exact", any('".."' in e for e in good("check", p)["errors"]))
+    # version 1.1 with alloc_end counted from cluster 0
+    def v11(b): ver(b"1.1.0.0")(b); struct.pack_into("<I", b, 56, 8 * 1022)
+    p = img(v11); i = good("info", p); ok("v1.1 alloc_end corrected", i["alloc_end"] == 8 * 1022 - ao, i["alloc_end"])
+    ok("v1.1 check clean", good("check", p)["errors"] == []); good("import", p, mkpsu(b"NEW")); c = good("check", p)   # test/fsck.py does not know the 1.1 rule
+    ok("v1.1 import check clean", c["errors"] == [] and c["lost_clusters"] == 0, c)
+    p = img(lambda b: (ver(b"1.2.0.0")(b), struct.pack_into("<I", b, 56, 8 * 1022))); ok("v1.2 alloc_end kept", good("info", p)["alloc_end"] == 8192 - ao)
+    # "erases to zeroes" comes from the card, not the superblock: marks of zero are a finished copy of block 0
+    def zero_marks(b):
+        b[0x151] = 0x3b; b[1023 * B:1024 * B] = b[0:B]; b[1022 * B:1023 * B] = bytes(B)
+    p = img(zero_marks); ok("image: superblock says zeroes, journal clean", good("info", p)["journal"] == "clean" and good("check", p)["errors"] == [])
+    h = HW(img(zero_marks, "ps2")); r = h.run("info", "fakehw", confirm=None)
+    ok("hw: the card erases to ff, so zero marks are pending", r.res and r.res["journal"] == "pending", r.out[-300:])
+    r = h.run("check", "fakehw", confirm=None); ok("hw check: pending, no errors", r.res and r.res["journal"] == "pending" and r.res["errors"] == [], r.out[-300:]); h.drop()
+    h = HW(img(lambda b: b, "ps2")); r = h.run("info", "fakehw", confirm=None); ok("hw: normal card clean", r.res and r.res["journal"] == "clean", r.out[-300:]); h.drop()
+    # warnings: where a PS2 would see the card differently
+    ok("no warnings on a normal card", good("check", base)["warnings"] == [])
+    p = img(lambda b: struct.pack_into("<I", b, 48, 8192 - 512)); w = good("check", p)["warnings"]
+    ok("warning: size", any("different size" in x for x in w), w)
+    h = HW(img(lambda b: b, "ps2")); r = h.run("check", "fakehw", confirm=None, ppb=32)
+    ok("warning: erase block size", r.res and any("erase block" in x for x in r.res.get("warnings", [])), r.out[-300:]); h.drop()
+    def lost0(b):
+        b[1023 * B:1024 * B] = b[0:B]; m = struct.pack("<I", 1 << 31) + bytes(508); b[1022 * B:1022 * B + 512] = m; b[1022 * B + 512:1022 * B + 1024] = m
+    p = img(lost0, "ps2"); flip(p, 0, 0, 1, 2, 9, 17, 33)
+    c = good("check", p); ok("warning: page 0 from the journal", any("page 0" in x for x in c["warnings"]) and c["journal"] == "pending", c)
+
 # ---- live signals, real binary, image files ---------------------------
 def t_signal_image():
     img = mkimg(128); o = tmp()

@@ -389,3 +389,20 @@ journals only blocks with table/folder clusters, file data is rewritten in place
 from a hint each time; one page per SIO2 transaction. Nothing there to copy beyond what is above.
 Reads: Sony's PS3 library uses AA 52 (one-request page read); this adaptor answers 55 a4. Bigger 0x43 chunks work
 (176 and 255 bytes, data identical) but save only 9%: not used.
+
+## What a PS2 makes of a card (mcman), 2026-12-28
+Compared with ps2sdk's mcman (mcman_setdevinfos, mcman_checkBackupBlocks), read in source, not tried on a console:
+- "Erases to zeroes" comes from the card's own answer (command 26): mcman copies only the first 0x150 bytes of page 0
+  over its record, so the superblock's card_type and card_flags (0x150, 0x151) are never used. The journal code took
+  it from the superblock; on a card that erases to zeroes with a 0x2b superblock, clean marks (0, 0) would have read
+  as a finished copy of block 0. Now: from the card on hardware (ps2fs_erases_to_zero, card_from), from the superblock
+  in images. No card seen so far erases to zeroes; format and rebuild already refuse such cards.
+- Format version 1.0 (bytes 28, 30) and a root not starting with exactly "." and ".." are "unformatted" to a PS2:
+  check reports them as errors, mounts are read-only, a quick format refuses 1.0 (it keeps the superblock; rebuild
+  writes 1.2). Version 1.1 cards whose alloc_end counts from cluster 0 are corrected as mcman does (ps2fs_sb_adjust,
+  also in info).
+- check has "warnings" (shown in the app without calling the card bad): page 0 taken from the journal (a PS2 says
+  unformatted until the write is finished), a superblock size or erase block size different from the card's.
+- Left as they are: marks that disagree (mcman restores into the first one anyway, we refuse), the usable cluster
+  count with bad blocks (ours is lower). Erased-page detection and card-change handling already match.
+- test/tool_test.py t_ps2_rules.

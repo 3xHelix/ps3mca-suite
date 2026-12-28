@@ -352,6 +352,7 @@ typedef struct {
 } guard_t;
 
 static guard_t *G(mc_backend_t *b) { return b->ctx; }
+static void g_describe(void *ctx, mc_desc_t *d) { *d = ((guard_t *)ctx)->d; }
 #define CHECKED (opt.no_readback ? "false" : "true")    /* written and read back */
 
 static int note(guard_t *g, int r)
@@ -441,7 +442,7 @@ static mc_backend_t *guard(mc_backend_t *in)
     *b = (mc_backend_t){ .read_page = g_read_page, .write_block = g_write_block,
                          .recover = g_recover, .read_raw = g_read_raw, .gone = g_gone,
                          .sync = g_sync, .get_page_count = g_pages, .close = g_close,
-                         .ctx = g, .erase_pages = in->erase_pages,
+                         .describe = g_describe, .ctx = g, .erase_pages = in->erase_pages,
                          .write_eblock = in->write_eblock ? g_write_eblock : NULL };
     return b;
 }
@@ -790,6 +791,8 @@ typedef struct card_s {
     uint32_t pages, blocks, fixed, bad;
     uint8_t *d, *st;
     int      has_sb;                /* a superblock was recognised */
+    int      sb_journal;            /* ... only in the journal: page 0 is lost */
+    int      zeros, zeros_hw;       /* erased journal marks read as zeroes; known from the card */
     ps2fs_superblock_t sb;
 } card_t;
 
@@ -898,10 +901,23 @@ static void card_parse(card_t *c)
 {
     c->has_sb = c->st[0] != PG_BAD && superblock_parse(c->d, &c->sb, NULL) == 0 &&
                 sb_valid(&c->sb, c->pages);
+    c->sb_journal = 0;
     if (!c->has_sb)
-        c->has_sb = ps2fs_sb_from_journal(c->pages, 0, rd_card, c, &c->sb) == 0 && sb_valid(&c->sb, c->pages);
-    if (c->has_sb && c->sb.alloc_end > c->sb.clusters_per_card - c->sb.alloc_offset)
-        c->sb.alloc_end = c->sb.clusters_per_card - c->sb.alloc_offset;
+        c->sb_journal = c->has_sb =
+            ps2fs_sb_from_journal(c->pages, 0, rd_card, c, &c->sb) == 0 && sb_valid(&c->sb, c->pages);
+    if (c->has_sb) {
+        ps2fs_sb_adjust(&c->sb);
+        if (!c->zeros_hw)           /* an image: the superblock says */
+            c->zeros = (c->sb.card_flags & 0x10) != 0;
+    }
+}
+
+/* On hardware the console takes "erases to zeroes" from the card, never from the superblock. */
+static void card_from(mc_backend_t *b, card_t *c)
+{
+    const mc_desc_t *d = &G(b)->d;
+    c->zeros_hw = d->hw;
+    c->zeros = d->hw && d->erased == 0;
 }
 
 static void card_load(mc_backend_t *b, card_t *c, const char *phase)
@@ -915,6 +931,7 @@ static void card_load(mc_backend_t *b, card_t *c, const char *phase)
         card_page(c, p, st, data);
         progress(phase, p + 1, c->pages);
     }
+    card_from(b, c);
     card_parse(c);
 }
 
@@ -960,10 +977,10 @@ static int has_bad_blocks(const ps2fs_superblock_t *s)
 
 enum { J_CLEAN, J_PARTIAL, J_READY, J_BROKEN };
 
-static int marks(uint32_t v1, uint32_t v2, const ps2fs_superblock_t *s, uint32_t blocks,
+static int marks(uint32_t v1, uint32_t v2, const ps2fs_superblock_t *s, int zeros, uint32_t blocks,
                  uint32_t *target)
 {
-    if (s->card_flags & 0x10) {
+    if (zeros) {
         v1 = v1 ? v1 : NONE;
         v2 = v2 ? v2 : NONE;
     }
@@ -982,7 +999,7 @@ static int card_journal(const card_t *c, uint32_t *target)
 
     memcpy(&v1, blk(c, b2), 4);
     memcpy(&v2, blk(c, b2) + MC_PAGE_SIZE, 4);
-    int j = marks(v1, v2, &c->sb, c->blocks / k, target);
+    int j = marks(v1, v2, &c->sb, c->zeros, c->blocks / k, target);
     if (c->st[b2 * MC_PAGES_PER_BLOCK] == PG_BAD || c->st[b2 * MC_PAGES_PER_BLOCK + 1] == PG_BAD)
         j = J_PARTIAL;              /* unreadable marks never stand for a finished copy */
     for (uint32_t i = 0; j == J_READY && i < k; i++)
@@ -1137,8 +1154,15 @@ static void ck_run(check_t *k, const card_t *c)
         memcpy(&r, p, sizeof(r));
     if (!p || !(r.mode & DF_DIRECTORY) || r.name[0] != '.')
         ck_err(k, "the root directory is missing");
-    else
+    else {
+        ps2fs_dirent_t up;
+        memcpy(&up, p + MC_PAGE_SIZE, sizeof(up));
+        if (!ps2fs_root_names_ok(r.name, up.name))
+            ck_err(k, "the root directory does not start with \".\" and \"..\": a PS2 would take the card for unformatted");
         ck_dir(k, c->sb.rootdir_cluster, r.length, "", 0, 0, 0);
+    }
+    if (ps2fs_sb_unformatted(&c->sb))
+        ck_err(k, "format version 1.0: a PS2 would take the card for unformatted");
     if (k->nodes > MAX_NODES)
         ck_err(k, "too many directory entries");
     for (uint32_t n = 0; n < c->sb.alloc_end; n++) {
@@ -1192,6 +1216,7 @@ static void dump(mc_backend_t *b, const char *path, int ecc, int verify, int str
         progress(ph1, p + 1, n);
     }
     out_flush();
+    card_from(b, keep);
     card_parse(keep);
     if (strict && keep->has_sb && card_journal(keep, &target) != J_READY)
         target = NONE;
@@ -1749,7 +1774,7 @@ static int settle_journal(mc_backend_t *b, card_t *c)
     if ((r = b->recover(b->ctx, c->sb.backup_block1, c->sb.backup_block2)))
         die_io(b, r, "clearing the journal");
     if (!G(b)->d.hw) {              /* images: recover() leaves this to us */
-        memset(m, c->sb.card_flags & 0x10 ? 0 : 0xff, sizeof(m));
+        memset(m, c->zeros ? 0 : 0xff, sizeof(m));
         if ((r = b->write_block(b->ctx, c->sb.backup_block2 * k, m, 0, 0)))   /* the marks' half */
             die_io(b, r, "clearing the journal");
     }
@@ -1777,6 +1802,7 @@ static void load_system(mc_backend_t *b, card_t *c)
     card_init(c, mc_page_count(b));
     memset(c->d, 0xff, (size_t)c->pages * MC_PAGE_SIZE);
     load_block(b, c, 0);
+    card_from(b, c);
     card_parse(c);
     if (!c->has_sb)
         return;
@@ -1933,6 +1959,8 @@ static void quick_format(mc_backend_t *b, int *settled)
         die("badfs", "there is no PS2 filesystem to format");
     if (has_bad_blocks(&c.sb))
         die("unsupported", "the card has bad blocks; format it in a console");
+    if (ps2fs_sb_unformatted(&c.sb))     /* a quick format keeps the superblock */
+        die("badfs", "format version 1.0, which a PS2 does not accept: rebuild the card instead (format --rebuild)");
     /* Check the system area as it will be once a pending write is complete. */
     card_t v = c;
     v.d = need(malloc((size_t)c.pages * MC_PAGE_SIZE));
@@ -2399,6 +2427,8 @@ static int info_into(mc_backend_t *b, const char *path)
         fmt = 1;                    /* the journal finishes it; see card_parse */
         fault = "";
     }
+    if (fmt)
+        ps2fs_sb_adjust(&s);        /* alloc_end as the console (and the core) take it */
     G(b)->err = 0;
     int j = J_CLEAN;
     if (fmt) {
@@ -2413,7 +2443,7 @@ static int info_into(mc_backend_t *b, const char *path)
         else if (r)
             die_io(b, r, "reading the journal");
         else
-            j = marks(v1, v2, &s, pages / s.pages_per_block, &t);
+            j = marks(v1, v2, &s, ps2fs_erases_to_zero(b, &s), pages / s.pages_per_block, &t);
         G(b)->err = 0;
         if (ps2fs_mount(b, 0) == 0) {
             G(b)->err = 0;
@@ -3002,6 +3032,7 @@ static void cmd_check(char **a)
     check_t k;
     uint32_t t;
     mc_backend_t *b = open_card(a[0], 0);
+    mc_desc_t d = G(b)->d;
 
     card_load(b, &c, "scan");
     close_card(b);
@@ -3012,6 +3043,16 @@ static void cmd_check(char **a)
     if (!c.has_sb)
         die("badfs", "there is no PS2 filesystem here");
     uint32_t fixed = c.fixed, bad = c.bad;
+    /* Where a PS2 would see the card differently, though nothing is damaged by our reading. */
+    const char *warn[3];
+    int nw = 0;
+    if (c.sb_journal)
+        warn[nw++] = "page 0 was lost while block 0 was being written; it is taken from the journal, "
+                     "but a PS2 would take the card for unformatted until the write is finished here";
+    if (c.sb.clusters_per_card * 2 != c.pages)
+        warn[nw++] = "the superblock gives a different size than the card; a PS2 uses the superblock's";
+    if (d.hw && d.erase_pages && c.sb.pages_per_block != d.erase_pages)
+        warn[nw++] = "the superblock gives a different erase block size than the card; a PS2 mixes the two";
     int j = card_replay(&c, &t);
     if (!c.has_sb)
         die("badfs", "the superblock is damaged");
@@ -3033,6 +3074,11 @@ static void cmd_check(char **a)
     for (uint32_t i = 0; i < k.n; i++) {
         fputs(i ? "," : "", J);
         js_card(J, k.err[i], strlen(k.err[i]));
+    }
+    fputs("],\"warnings\":[", J);
+    for (int i = 0; i < nw; i++) {
+        fputs(i ? "," : "", J);
+        js_card(J, warn[i], strlen(warn[i]));
     }
     fprintf(J, "],\"error_count\":%u,\"ecc_corrected\":%u,\"ecc_bad\":%u,\"lost_clusters\":%u,"
             "\"files\":%u,\"journal\":\"%s\"", k.total, fixed, bad, k.lost, k.files, js_name[j]);

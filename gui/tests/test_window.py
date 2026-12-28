@@ -22,6 +22,7 @@ from ps3mca.ui.main import FormatSheet
 from ps3mca.ui.overlay import ChoiceSheet, ConfirmSheet, MessageSheet
 from ps3mca.ui.settings_ui import FmcbSheet
 from ps3mca.ui.transfer import ConflictSheet
+from ps3mca.ui.widgets import Callout
 from ps3mca.ui.wizards import BackupWizard, CloneWizard, RestoreWizard
 
 
@@ -165,6 +166,18 @@ class Loading(Case):
         self.settle()
         self.assertEqual(self.hw.save("JUNK9").icon_state, "failed")
         self.assertEqual(self.hw.save("JUNK9").title1, "X")
+
+    def test_check_shows_warnings_without_calling_the_card_bad(self):
+        w = "the superblock gives a different size than the card; a PS2 uses the superblock's"
+        self.inject(check={"mode": "extra", "result": {"warnings": [w, 7]}})
+        self.studio.run(ops.make_check(self.studio, "hw", "card"))
+        o = self.finish()
+        self.assertEqual((o.data["errors"], o.data["warnings"]), ([], [w]))
+        self.until(lambda: isinstance(self.sheet, MessageSheet))
+        texts = [c.msg.text() for c in self.sheet.findChildren(Callout)]
+        self.assertIn(w, texts)
+        self.assertIn("The card is consistent", " ".join(l.text() for l in self.sheet.findChildren(QLabel)))
+        self.dismiss()
 
     def test_key_material_is_redacted_from_the_log(self):
         self.inject(check={"mode": "key-leak"})
